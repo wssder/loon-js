@@ -34,7 +34,7 @@ function parseArguments() {
 }
 
 const args = parseArguments();
-const ISP_TYPE = String(args.isp_type || "V2Too_Auto");
+const ISP_TYPE = String(args.isp_type || "V2Too(自动三网)");
 const TOP_COUNT = Math.max(1, Math.min(5, parseInt(args.ip_count || "3", 10) || 3));
 const ENABLE_PROBE = args.enable_probe === undefined ? true : (args.enable_probe === true || args.enable_probe === "true");
 const CF_TOKEN = String(args.cf_token || "").trim();
@@ -45,15 +45,17 @@ const CUSTOM_API = String(args.custom_api || "").trim();
 const V2TOO_API_BASE = "https://ip.v2too.top/api/nodes";
 
 const SOURCE_MAP = {
-    "V2Too_Auto": V2TOO_API_BASE + "?carrier={carrier}",
-    "V2Too_CM": V2TOO_API_BASE + "?carrier=cm",
-    "V2Too_CT": V2TOO_API_BASE + "?carrier=ct",
-    "V2Too_CU": V2TOO_API_BASE + "?carrier=cu",
-    "UOUIN": "https://bestcf.tools12345.com/uouin/all.txt",
-    "CFYes": "https://bestcf.tools12345.com/cfyes/ipv4.txt",
-    "Mia": "https://bestcf.tools12345.com/xinyitang3/ipv4.txt",
-    "WeTest": "https://bestcf.tools12345.com/wetest/ipv4.txt",
-    "Custom_自定义": CUSTOM_API
+    "V2Too(自动三网)": V2TOO_API_BASE + "?carrier={carrier}", // 自动识别本机运营商
+    "vvHan(分三网·30分)": "https://bestcf.tools12345.com/vvhan/ipv4.txt", // 分三网，每半小时更新
+    "MJZ(联通·45分)": "https://cf.junzhen.qzz.io/best_ips.txt", // 联通专用，每45分钟更新
+    "UOUIN(三网测速·30分)": "https://bestcf.tools12345.com/uouin/all.txt", // 三网带测速，每半小时更新
+    "CFYes(分三网·30分)": "https://bestcf.tools12345.com/cfyes/ipv4.txt", // 分三网，每半小时更新
+    "WeTest(分三网·30分)": "https://bestcf.tools12345.com/wetest/ipv4.txt", // 分三网，每半小时更新
+    "Mia(30分)": "https://bestcf.tools12345.com/xinyitang3/ipv4.txt", // 每半小时更新
+    "LuoLi(1小时)": "https://bestcf.tools12345.com/luoli/all.txt", // 每小时更新
+    "ZhiXuan(纯IP·1小时)": "https://bestcf.tools12345.com/zhixuanwang/ipv4-onlyip.txt", // 纯 IPv4，每小时更新
+    "天诚1(多地区·早中晚)": "https://bestcf.tools12345.com/tiancheng/all.txt", // 多地区全量版，早中晚更新
+    "Custom(自定义)": CUSTOM_API // 自定义 API（支持逗号多源与占位符）
 };
 
 const CARRIER_META = {
@@ -545,12 +547,8 @@ async function main() {
         throw new Error("IP 数据源地址为空");
     }
 
-    // 固定线路 V2Too_CM/CT/CU 直接锁定对应运营商；其余模式（含 V2Too_Auto、UOUIN、Custom_自定义）均先直连识别本机运营商
-    let carrier = "";
-    if (ISP_TYPE === "V2Too_CM") carrier = "cm";
-    else if (ISP_TYPE === "V2Too_CT") carrier = "ct";
-    else if (ISP_TYPE === "V2Too_CU") carrier = "cu";
-    else carrier = await detectLocalCarrier();
+    // 统一先直连识别本机运营商，供占位符替换及多运营商文本自动筛选
+    const carrier = await detectLocalCarrier();
 
     const routeLabel = ISP_TYPE + " (" + CARRIER_META[carrier].label + "/" + carrier + ")";
     const candidateIPs = await fetchCandidatesFromSources(rawSourceSpec, carrier);
