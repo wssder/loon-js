@@ -534,6 +534,9 @@ async function main() {
     log("本地测速: " + (ENABLE_PROBE ? "开启" : "关闭"));
 
     if (!CF_TOKEN || !ZONE_ID || !RECORD_NAME) {
+        const argType = typeof $argument;
+        const argKeys = Object.keys(args).join(", ");
+        log("参数调试: typeof $argument=" + argType + ", 已解析键=[" + argKeys + "]");
         throw new Error("参数不完整，请检查 Token、Zone ID 和反代子域名");
     }
 
