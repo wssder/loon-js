@@ -3,7 +3,58 @@
  * Loon 专用
  */
 
-const args = (typeof $argument === "object" && $argument !== null) ? $argument : {};
+function parseArguments() {
+    if (typeof $argument === "undefined" || $argument === null) return {};
+    if (Array.isArray($argument)) {
+        return {
+            isp_type: $argument[0],
+            ip_count: $argument[1],
+            enable_probe: $argument[2],
+            cf_token: $argument[3],
+            zone_id: $argument[4],
+            record_name: $argument[5],
+            custom_api: $argument.slice(6).join(",")
+        };
+    }
+    if (typeof $argument === "object") return $argument;
+    if (typeof $argument === "string") {
+        const trimmed = $argument.trim();
+        if (!trimmed) return {};
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+        } catch (_) {}
+        if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+            const parts = trimmed.slice(1, -1).split(",");
+            if (parts.length >= 6) {
+                return {
+                    isp_type: parts[0].trim(),
+                    ip_count: parts[1].trim(),
+                    enable_probe: parts[2].trim(),
+                    cf_token: parts[3].trim(),
+                    zone_id: parts[4].trim(),
+                    record_name: parts[5].trim(),
+                    custom_api: parts.slice(6).join(",").trim()
+                };
+            }
+        }
+        if (trimmed.includes("=")) {
+            const obj = {};
+            for (const pair of trimmed.split("&")) {
+                const idx = pair.indexOf("=");
+                if (idx > 0) {
+                    const k = decodeURIComponent(pair.slice(0, idx).trim());
+                    const v = decodeURIComponent(pair.slice(idx + 1).trim());
+                    obj[k] = v;
+                }
+            }
+            return obj;
+        }
+    }
+    return {};
+}
+
+const args = parseArguments();
 const ISP_TYPE = String(args.isp_type || "V2Too_Auto");
 const TOP_COUNT = Math.max(1, Math.min(5, parseInt(args.ip_count || "3", 10) || 3));
 const ENABLE_PROBE = args.enable_probe === undefined ? true : (args.enable_probe === true || args.enable_probe === "true");
