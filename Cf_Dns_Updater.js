@@ -4,52 +4,31 @@
  */
 
 function parseArguments() {
-    if (typeof $argument === "undefined" || $argument === null) return {};
-    if (Array.isArray($argument)) {
-        return {
-            isp_type: $argument[0],
-            ip_count: $argument[1],
-            enable_probe: $argument[2],
-            cf_token: $argument[3],
-            zone_id: $argument[4],
-            record_name: $argument[5],
-            custom_api: $argument.slice(6).join(",")
-        };
+    if (typeof $argument === "undefined" || $argument === null) {
+        return {};
     }
-    if (typeof $argument === "object") return $argument;
+    if (typeof $argument === "object") {
+        return $argument;
+    }
     if (typeof $argument === "string") {
-        const trimmed = $argument.trim();
-        if (!trimmed) return {};
+        const raw = $argument.trim();
+        if (!raw) return {};
         try {
-            const parsed = JSON.parse(trimmed);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") return parsed;
         } catch (_) {}
-        if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-            const parts = trimmed.slice(1, -1).split(",");
-            if (parts.length >= 6) {
-                return {
-                    isp_type: parts[0].trim(),
-                    ip_count: parts[1].trim(),
-                    enable_probe: parts[2].trim(),
-                    cf_token: parts[3].trim(),
-                    zone_id: parts[4].trim(),
-                    record_name: parts[5].trim(),
-                    custom_api: parts.slice(6).join(",").trim()
-                };
-            }
+        const obj = {};
+        for (const part of raw.split("&")) {
+            if (!part) continue;
+            const eqIdx = part.indexOf("=");
+            if (eqIdx === -1) continue;
+            let k = part.slice(0, eqIdx).trim();
+            let v = part.slice(eqIdx + 1).trim();
+            try { k = decodeURIComponent(k); } catch (_) {}
+            try { v = decodeURIComponent(v); } catch (_) {}
+            if (k) obj[k] = v;
         }
-        if (trimmed.includes("=")) {
-            const obj = {};
-            for (const pair of trimmed.split("&")) {
-                const idx = pair.indexOf("=");
-                if (idx > 0) {
-                    const k = decodeURIComponent(pair.slice(0, idx).trim());
-                    const v = decodeURIComponent(pair.slice(idx + 1).trim());
-                    obj[k] = v;
-                }
-            }
-            return obj;
-        }
+        return obj;
     }
     return {};
 }
@@ -110,6 +89,10 @@ function notify(title, subtitle, body) {
 
 function httpRequest(method, options) {
     return new Promise((resolve, reject) => {
+        if (typeof $httpClient === "undefined" || !$httpClient) {
+            reject(new Error("当前运行环境缺少 $httpClient"));
+            return;
+        }
         const fn = $httpClient[String(method).toLowerCase()];
         if (typeof fn !== "function") {
             reject(new Error("不支持 HTTP 方法: " + method));
@@ -706,5 +689,7 @@ main()
         notify("❌ CF 优选 DNS 更新失败", message, "请查看 Loon 运行日志");
     })
     .finally(() => {
-        $done();
+        if (typeof $done === "function") {
+            $done();
+        }
     });
