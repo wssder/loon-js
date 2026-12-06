@@ -11,4 +11,4 @@ record_name = input, "", tag = [DNS]域名, desc = 需要更新的完整 DNS 主
 custom_api = input, "https://ip.v2too.top/api/nodes?carrier={carrier}", tag = [高级]自定义 API, desc = 支持任意文本/JSON 地址、逗号拼接多源，以及 {carrier}/{CARRIER}/{isp}/{isp_cn} 占位符。
 cron_exp = input, "0 4 * * *", tag = [定时]Cron, desc = 默认每天凌晨 4 点运行。
 [Script]
-cron {cron_exp} then script("https://raw.githubusercontent.com/wssder/loon-js/main/Cf_Dns_Updater.js", {{isp_type}, ￼{enable_probe}, ￼{zone_id}, ￼{custom_api}}) with tag="CF优选DNS更新", timeout=180
+cron {cron_exp} script-path=https://raw.githubusercontent.com/wssder/loon-js/main/Cf_Dns_Updater.js, tag=CF优选DNS更新, timeout=180, argument={isp_type,ip_count,enable_probe,cf_token,zone_id,record_name,custom_api}
