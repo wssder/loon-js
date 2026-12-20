@@ -1,6 +1,7 @@
 /**
  * DNSHE 优选 DNS 更新脚本 (适配 Loon 3.5.x + Cloudflare for SaaS)
- * 支持两种模式：
+ * 支持三种模式：
+ *   - AUTO 模式：同时拉取候选 CNAME 列表与反代/优选 IP 池，统一本地直连 443 测速，谁最优写谁（CNAME 与 A 自动互斥切换）
  *   - CNAME 模式：一键切换单个优选 CNAME，或对逗号分隔的多个优选 CNAME 本地直连测速后自动择优写入
  *   - A 模式：从手动反代 IP 或自定义 API 拉取候选 IPv4，本地直连 443 探测择优写入 A 记录
  * 安全保护：仅操作目标 record_name 的 A / CNAME 记录，绝不触碰 TXT 验证记录。
@@ -54,7 +55,7 @@ function getArgs() {
   };
 
   return {
-    mode: String(parsed.mode || "CNAME").trim().toUpperCase(),
+    mode: String(parsed.mode || "AUTO").trim().toUpperCase(),
     cname_target: String(parsed.cname_target || "saas.sin.fan").trim(),
     custom_api: String(parsed.custom_api || "").trim(),
     manual_ips: String(parsed.manual_ips || "").trim(),
@@ -399,7 +400,42 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     let desiredContents = [];
     let detailNote = "";
 
-    if (desiredType === "CNAME") {
+    if (cfg.mode === "AUTO") {
+      const cnameCandidates = splitList(cfg.cname_target);
+      const ipCandidates = await fetchCandidateIps(cfg);
+      const typeMap = new Map();
+      cnameCandidates.forEach((c) => typeMap.set(c, "CNAME"));
+      ipCandidates.forEach((ip) => typeMap.set(ip, "A"));
+      const allTargets = [...typeMap.keys()];
+      log(`AUTO 混合候选: CNAME ${cnameCandidates.length} 个 + IP ${ipCandidates.length} 个`);
+      if (allTargets.length === 0) {
+        throw new Error("AUTO 模式下未提供任何候选 CNAME 或 IP");
+      }
+      if (cfg.enable_probe) {
+        const ranked = await probeBatch(allTargets);
+        if (ranked.length === 0) {
+          throw new Error("全部候选 CNAME 和 IP 本地 443 探测均失败");
+        }
+        const winner = ranked[0];
+        desiredType = typeMap.get(winner.target) || "CNAME";
+        if (desiredType === "CNAME") {
+          desiredContents = [winner.target];
+          detailNote = `${winner.median}ms`;
+          log(`AUTO 最优胜出: [CNAME] ${winner.target} (${detailNote})`);
+        } else {
+          const topIps = ranked.filter((r) => typeMap.get(r.target) === "A").slice(0, cfg.ip_count);
+          desiredContents = topIps.map((p) => p.target);
+          detailNote = topIps.map((p) => `${p.median}ms`).join("/");
+          log(`AUTO 最优胜出: [A] ${topIps.map((p) => `${p.target}(${p.median}ms)`).join(", ")}`);
+        }
+      } else {
+        const first = allTargets[0];
+        desiredType = typeMap.get(first) || "CNAME";
+        desiredContents = [first];
+        detailNote = "未测速";
+        log(`AUTO 未测速直接选用: [${desiredType}] ${first}`);
+      }
+    } else if (desiredType === "CNAME") {
       const candidates = splitList(cfg.cname_target);
       log(`候选 CNAME (${candidates.length} 个): ${candidates.join(", ")}`);
       if (candidates.length === 0) {
