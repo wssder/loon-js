@@ -1,0 +1,409 @@
+/**
+ * DNSHE 优选 DNS 更新脚本 (适配 Loon 3.5.x + Cloudflare for SaaS)
+ * 支持两种模式：
+ *   - CNAME 模式：一键切换单个优选 CNAME，或对逗号分隔的多个优选 CNAME 本地直连测速后自动择优写入
+ *   - A 模式：从手动反代 IP 或自定义 API 拉取候选 IPv4，本地直连 443 探测择优写入 A 记录
+ * 安全保护：仅操作目标 record_name 的 A / CNAME 记录，绝不触碰 TXT 验证记录。
+ */
+
+const DNSHE_API_BASE = "https://api005.dnshe.com/index.php";
+const DEFAULT_TTL = 600;
+const MIN_LATENCY_MS = 5;
+const MAX_LATENCY_MS = 1500;
+const PROBE_ROUNDS = 3;
+const PROBE_TIMEOUT_MS = 2500;
+const MAX_CANDIDATES = 25;
+const PROBE_CONCURRENCY = 5;
+
+function getArgs() {
+  const raw = typeof $argument !== "undefined" ? $argument : {};
+  let parsed = {};
+  if (typeof raw === "string") {
+    raw.split("&").forEach((pair) => {
+      const idx = pair.indexOf("=");
+      if (idx > 0) {
+        const k = decodeURIComponent(pair.slice(0, idx).trim());
+        const v = decodeURIComponent(pair.slice(idx + 1).trim());
+        parsed[k] = v;
+      }
+    });
+  } else if (raw && typeof raw === "object") {
+    parsed = { ...raw };
+  }
+
+  const toBool = (val, defVal) => {
+    if (typeof val === "boolean") return val;
+    if (typeof val === "string") {
+      const s = val.trim().toLowerCase();
+      if (s === "true" || s === "1" || s === "yes") return true;
+      if (s === "false" || s === "0" || s === "no") return false;
+    }
+    return defVal;
+  };
+
+  const toInt = (val, defVal, minVal, maxVal) => {
+    const n = parseInt(val, 10);
+    if (Number.isNaN(n)) return defVal;
+    return Math.min(maxVal, Math.max(minVal, n));
+  };
+
+  return {
+    mode: String(parsed.mode || "CNAME").trim().toUpperCase(),
+    cname_target: String(parsed.cname_target || "saas.sin.fan").trim(),
+    custom_api: String(parsed.custom_api || "").trim(),
+    manual_ips: String(parsed.manual_ips || "").trim(),
+    ip_count: toInt(parsed.ip_count, 1, 1, 5),
+    enable_probe: toBool(parsed.enable_probe, true),
+    api_key: String(parsed.api_key || "").trim(),
+    api_secret: String(parsed.api_secret || "").trim(),
+    domain: String(parsed.domain || "doctorqin.bbroot.com").trim().toLowerCase(),
+    record_name: String(parsed.record_name || "emby").trim().toLowerCase(),
+  };
+}
+
+function httpRequest(method, options) {
+  return new Promise((resolve, reject) => {
+    const fn = $httpClient[method.toLowerCase()];
+    if (!fn) {
+      reject(new Error(`Unsupported HTTP method: ${method}`));
+      return;
+    }
+    fn(options, (error, response, body) => {
+      if (error) {
+        reject(error);
+      } else {
+        resolve({ response, body });
+      }
+    });
+  });
+}
+
+function buildDnsheUrl(endpoint, action, params = {}) {
+  const query = [
+    "m=domain_hub",
+    `endpoint=${encodeURIComponent(endpoint)}`,
+    `action=${encodeURIComponent(action)}`,
+  ];
+  Object.keys(params).forEach((k) => {
+    if (params[k] !== undefined && params[k] !== null && params[k] !== "") {
+      query.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(params[k]))}`);
+    }
+  });
+  return `${DNSHE_API_BASE}?${query.join("&")}`;
+}
+
+async function dnsheApi(cfg, endpoint, action, method = "GET", payload = null) {
+  const headers = {
+    "X-API-Key": cfg.api_key,
+    "X-API-Secret": cfg.api_secret,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  const isGet = method.toUpperCase() === "GET";
+  const url = buildDnsheUrl(endpoint, action, isGet && payload ? payload : {});
+  const reqOpts = { url, headers, timeout: 15 };
+  if (!isGet && payload) {
+    reqOpts.body = JSON.stringify(payload);
+  }
+  const { response, body } = await httpRequest(method, reqOpts);
+  let data;
+  try {
+    data = JSON.parse(body || "{}");
+  } catch (e) {
+    throw new Error(`DNSHE 响应非 JSON (HTTP ${response && response.status}): ${String(body).slice(0, 120)}`);
+  }
+  if (!data || data.success === false || (response && response.status >= 400)) {
+    throw new Error(data.error || data.message || `DNSHE API 失败 (HTTP ${response && response.status})`);
+  }
+  return data;
+}
+
+function isValidIpv4(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  if (nums[0] === 0 || nums[0] === 10 || nums[0] === 127) return false;
+  if (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31) return false;
+  if (nums[0] === 192 && nums[1] === 168) return false;
+  return true;
+}
+
+function extractIpv4List(text) {
+  if (!text) return [];
+  const matches = String(text).match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || [];
+  const seen = new Set();
+  const out = [];
+  for (const ip of matches) {
+    if (isValidIpv4(ip) && !seen.has(ip)) {
+      seen.add(ip);
+      out.push(ip);
+    }
+  }
+  return out;
+}
+
+function splitList(text) {
+  return String(text || "")
+    .split(/[\s,;|]+/)
+    .map((s) => s.trim().replace(/\.+$/, ""))
+    .filter(Boolean);
+}
+
+function isTlsAlertReply(errStr) {
+  const s = String(errStr || "").toLowerCase();
+  return (
+    s.includes("tls") ||
+    s.includes("ssl") ||
+    s.includes("handshake") ||
+    s.includes("certificate") ||
+    s.includes("lngcdasyncsockettlserror")
+  );
+}
+
+function isHardFailure(errStr) {
+  const s = String(errStr || "").toLowerCase();
+  return (
+    s.includes("timed out") ||
+    s.includes("timeout") ||
+    s.includes("refused") ||
+    s.includes("unreachable") ||
+    s.includes("reset") ||
+    s.includes("closed") ||
+    s.includes("cannot find host") ||
+    s.includes("offline")
+  );
+}
+
+function probeOnce(target) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    $httpClient.get(
+      {
+        url: `https://${target}/cdn-cgi/trace`,
+        node: "DIRECT",
+        timeout: PROBE_TIMEOUT_MS / 1000,
+      },
+      (error, response, body) => {
+        const latency = Date.now() - start;
+        if (error) {
+          if (isTlsAlertReply(error) && !isHardFailure(error)) {
+            if (latency >= MIN_LATENCY_MS && latency <= MAX_LATENCY_MS) {
+              resolve({ ok: true, latency });
+              return;
+            }
+          }
+          resolve({ ok: false, latency, reason: String(error) });
+          return;
+        }
+        const text = String(body || "");
+        if (text.includes("Error 1034") || text.includes("error code: 1034")) {
+          resolve({ ok: false, latency, reason: "Error 1034" });
+          return;
+        }
+        if (latency >= MIN_LATENCY_MS && latency <= MAX_LATENCY_MS) {
+          resolve({ ok: true, latency });
+        } else {
+          resolve({ ok: false, latency, reason: "out-of-range" });
+        }
+      }
+    );
+  });
+}
+
+async function probeTarget(target) {
+  const samples = [];
+  for (let i = 0; i < PROBE_ROUNDS; i++) {
+    const res = await probeOnce(target);
+    if (res.ok) samples.push(res.latency);
+  }
+  if (samples.length < 2) {
+    return { target, ok: false, median: Infinity, jitter: Infinity };
+  }
+  samples.sort((a, b) => a - b);
+  const median = samples[Math.floor(samples.length / 2)];
+  const jitter = samples[samples.length - 1] - samples[0];
+  return { target, ok: true, median, jitter, score: median + jitter * 0.5 };
+}
+
+async function probeBatch(targets) {
+  const results = [];
+  for (let i = 0; i < targets.length; i += PROBE_CONCURRENCY) {
+    const chunk = targets.slice(i, i + PROBE_CONCURRENCY);
+    const chunkRes = await Promise.all(chunk.map((t) => probeTarget(t)));
+    results.push(...chunkRes);
+  }
+  return results.filter((r) => r.ok).sort((a, b) => a.score - b.score);
+}
+
+async function fetchCandidateIps(cfg) {
+  let ips = extractIpv4List(cfg.manual_ips);
+  if (cfg.custom_api) {
+    try {
+      const { body } = await httpRequest("GET", {
+        url: cfg.custom_api,
+        timeout: 12,
+      });
+      const apiIps = extractIpv4List(body);
+      const seen = new Set(ips);
+      for (const ip of apiIps) {
+        if (!seen.has(ip)) {
+          seen.add(ip);
+          ips.push(ip);
+        }
+      }
+    } catch (e) {
+      console.log(`[DNSHE] 拉取 custom_api 失败: ${e}`);
+    }
+  }
+  return ips.slice(0, MAX_CANDIDATES);
+}
+
+async function resolveSubdomainId(cfg) {
+  const data = await dnsheApi(cfg, "subdomains", "list", "GET");
+  const list = data.subdomains || data.data || [];
+  const matched = list.find(
+    (s) => String(s.full_domain || "").toLowerCase() === cfg.domain
+  );
+  if (!matched) {
+    throw new Error(`未在 DNSHE 账号中找到域名: ${cfg.domain}`);
+  }
+  return matched.id;
+}
+
+function isTargetRecord(rec, recordName, domain) {
+  const type = String(rec.type || "").toUpperCase();
+  if (type !== "A" && type !== "CNAME") return false;
+  const name = String(rec.name || "").trim().toLowerCase();
+  return name === recordName || name === `${recordName}.${domain}`;
+}
+
+async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) {
+  const listRes = await dnsheApi(cfg, "dns_records", "list", "GET", {
+    subdomain_id: subdomainId,
+  });
+  const allRecords = listRes.records || listRes.data || [];
+  const existing = allRecords.filter((r) =>
+    isTargetRecord(r, cfg.record_name, cfg.domain)
+  );
+
+  const existingSameType = existing.filter(
+    (r) => String(r.type || "").toUpperCase() === desiredType
+  );
+  const existingOtherType = existing.filter(
+    (r) => String(r.type || "").toUpperCase() !== desiredType
+  );
+
+  const currentSet = existingSameType
+    .map((r) => String(r.content || "").trim().replace(/\.+$/, "").toLowerCase())
+    .sort()
+    .join(",");
+  const targetSet = desiredContents
+    .map((c) => String(c).trim().replace(/\.+$/, "").toLowerCase())
+    .sort()
+    .join(",");
+
+  if (existingOtherType.length === 0 && currentSet === targetSet) {
+    return { changed: false, summary: desiredContents.join(", ") };
+  }
+
+  for (const rec of existingOtherType) {
+    await dnsheApi(cfg, "dns_records", "delete", "POST", {
+      record_id: Number(rec.id || rec.record_id),
+    });
+  }
+
+  const reusable = [...existingSameType];
+  for (let i = 0; i < desiredContents.length; i++) {
+    const content = desiredContents[i];
+    if (i < reusable.length) {
+      const rec = reusable[i];
+      if (String(rec.content || "").trim().toLowerCase() !== content.toLowerCase()) {
+        await dnsheApi(cfg, "dns_records", "update", "POST", {
+          record_id: Number(rec.id || rec.record_id),
+          content,
+          ttl: DEFAULT_TTL,
+        });
+      }
+    } else {
+      await dnsheApi(cfg, "dns_records", "create", "POST", {
+        subdomain_id: Number(subdomainId),
+        name: cfg.record_name,
+        type: desiredType,
+        content,
+        ttl: DEFAULT_TTL,
+      });
+    }
+  }
+
+  for (let i = desiredContents.length; i < reusable.length; i++) {
+    const rec = reusable[i];
+    await dnsheApi(cfg, "dns_records", "delete", "POST", {
+      record_id: Number(rec.id || rec.record_id),
+    });
+  }
+
+  return { changed: true, summary: desiredContents.join(", ") };
+}
+
+(async () => {
+  const cfg = getArgs();
+  try {
+    if (!cfg.api_key || !cfg.api_secret) {
+      throw new Error("请在插件参数中填写 DNSHE 的 api_key 和 api_secret");
+    }
+
+    const subdomainId = await resolveSubdomainId(cfg);
+    let desiredType = cfg.mode === "A" ? "A" : "CNAME";
+    let desiredContents = [];
+    let detailNote = "";
+
+    if (desiredType === "CNAME") {
+      const candidates = splitList(cfg.cname_target);
+      if (candidates.length === 0) {
+        throw new Error("CNAME 模式下请至少填写一个优选域名");
+      }
+      if (candidates.length > 1 && cfg.enable_probe) {
+        const ranked = await probeBatch(candidates);
+        if (ranked.length === 0) {
+          throw new Error(`候选 CNAME 均不可达: ${candidates.join(", ")}`);
+        }
+        desiredContents = [ranked[0].target];
+        detailNote = `${ranked[0].median}ms`;
+      } else {
+        desiredContents = [candidates[0]];
+        detailNote = "直写";
+      }
+    } else {
+      const candidates = await fetchCandidateIps(cfg);
+      if (candidates.length === 0) {
+        throw new Error("A 模式下未获取到候选 IP，请检查 custom_api 或 manual_ips");
+      }
+      if (cfg.enable_probe) {
+        const ranked = await probeBatch(candidates);
+        if (ranked.length === 0) {
+          throw new Error("候选 IP 本地 443 探测全部失败");
+        }
+        const picked = ranked.slice(0, cfg.ip_count);
+        desiredContents = picked.map((p) => p.target);
+        detailNote = picked.map((p) => `${p.median}ms`).join("/");
+      } else {
+        desiredContents = candidates.slice(0, cfg.ip_count);
+        detailNote = "未测速";
+      }
+    }
+
+    const res = await syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents);
+    const fqdn = `${cfg.record_name}.${cfg.domain}`;
+    const actionText = res.changed ? "已更新" : "无需变更";
+    const msg = `${fqdn} [${desiredType}] -> ${res.summary} (${detailNote})`;
+    console.log(`[DNSHE] ${actionText}: ${msg}`);
+    $notification.post("DNSHE 优选 DNS", actionText, msg);
+  } catch (err) {
+    const errMsg = err && err.message ? err.message : String(err);
+    console.log(`[DNSHE] 更新失败: ${errMsg}`);
+    $notification.post("DNSHE 优选 DNS 失败", `${cfg.record_name}.${cfg.domain}`, errMsg);
+  } finally {
+    $done();
+  }
+})();
