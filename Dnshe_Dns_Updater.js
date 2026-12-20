@@ -12,6 +12,8 @@ const MIN_LATENCY_MS = 5;
 const MAX_LATENCY_MS = 1500;
 const PROBE_ROUNDS = 3;
 const PROBE_TIMEOUT_MS = 2500;
+const API_TIMEOUT_MS = 15000;
+const FETCH_TIMEOUT_MS = 12000;
 const MAX_CANDIDATES = 25;
 const PROBE_CONCURRENCY = 5;
 
@@ -101,7 +103,7 @@ async function dnsheApi(cfg, endpoint, action, method = "GET", payload = null) {
   };
   const isGet = method.toUpperCase() === "GET";
   const url = buildDnsheUrl(endpoint, action, isGet && payload ? payload : {});
-  const reqOpts = { url, headers, timeout: 15 };
+  const reqOpts = { url, headers, timeout: API_TIMEOUT_MS };
   if (!isGet && payload) {
     reqOpts.body = JSON.stringify(payload);
   }
@@ -182,7 +184,7 @@ function probeOnce(target) {
       {
         url: `https://${target}/cdn-cgi/trace`,
         node: "DIRECT",
-        timeout: PROBE_TIMEOUT_MS / 1000,
+        timeout: PROBE_TIMEOUT_MS,
       },
       (error, response, body) => {
         const latency = Date.now() - start;
@@ -242,7 +244,7 @@ async function fetchCandidateIps(cfg) {
     try {
       const { body } = await httpRequest("GET", {
         url: cfg.custom_api,
-        timeout: 12,
+        timeout: FETCH_TIMEOUT_MS,
       });
       const apiIps = extractIpv4List(body);
       const seen = new Set(ips);
