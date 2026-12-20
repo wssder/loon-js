@@ -17,6 +17,10 @@ const FETCH_TIMEOUT_MS = 12000;
 const MAX_CANDIDATES = 25;
 const PROBE_CONCURRENCY = 5;
 
+function log(msg) {
+  console.log(`[DNSHE] ${msg}`);
+}
+
 function getArgs() {
   const raw = typeof $argument !== "undefined" ? $argument : {};
   let parsed = {};
@@ -215,32 +219,47 @@ function probeOnce(target) {
 
 async function probeTarget(target) {
   const samples = [];
+  let lastReason = "";
   for (let i = 0; i < PROBE_ROUNDS; i++) {
     const res = await probeOnce(target);
-    if (res.ok) samples.push(res.latency);
+    if (res.ok) {
+      samples.push(res.latency);
+    } else if (res.reason) {
+      lastReason = res.reason;
+    }
   }
   if (samples.length < 2) {
+    log(`测速失败: ${target} (成功 ${samples.length}/${PROBE_ROUNDS}${lastReason ? `, ${lastReason.slice(0, 60)}` : ""})`);
     return { target, ok: false, median: Infinity, jitter: Infinity };
   }
   samples.sort((a, b) => a - b);
   const median = samples[Math.floor(samples.length / 2)];
   const jitter = samples[samples.length - 1] - samples[0];
-  return { target, ok: true, median, jitter, score: median + jitter * 0.5 };
+  const score = Math.round((median + jitter * 0.5) * 10) / 10;
+  log(`测速通过: ${target} | 中位 ${median}ms | 抖动 ${jitter}ms | 样本 [${samples.join(",")}]`);
+  return { target, ok: true, median, jitter, score };
 }
 
 async function probeBatch(targets) {
+  log(`开始本地直连 443 测速，共 ${targets.length} 个候选（每项 ${PROBE_ROUNDS} 轮）...`);
   const results = [];
   for (let i = 0; i < targets.length; i += PROBE_CONCURRENCY) {
     const chunk = targets.slice(i, i + PROBE_CONCURRENCY);
     const chunkRes = await Promise.all(chunk.map((t) => probeTarget(t)));
     results.push(...chunkRes);
   }
-  return results.filter((r) => r.ok).sort((a, b) => a.score - b.score);
+  const passed = results.filter((r) => r.ok).sort((a, b) => a.score - b.score);
+  log(`测速完成：可用 ${passed.length}/${targets.length}`);
+  return passed;
 }
 
 async function fetchCandidateIps(cfg) {
   let ips = extractIpv4List(cfg.manual_ips);
+  if (ips.length > 0) {
+    log(`手动候选 IP: ${ips.length} 个`);
+  }
   if (cfg.custom_api) {
+    log(`正在拉取优选 IP 接口: ${cfg.custom_api}`);
     try {
       const { body } = await httpRequest("GET", {
         url: cfg.custom_api,
@@ -248,20 +267,26 @@ async function fetchCandidateIps(cfg) {
       });
       const apiIps = extractIpv4List(body);
       const seen = new Set(ips);
+      let added = 0;
       for (const ip of apiIps) {
         if (!seen.has(ip)) {
           seen.add(ip);
           ips.push(ip);
+          added++;
         }
       }
+      log(`接口获取 IP: ${apiIps.length} 个，去重后新增 ${added} 个`);
     } catch (e) {
-      console.log(`[DNSHE] 拉取 custom_api 失败: ${e}`);
+      log(`拉取 custom_api 失败: ${e}`);
     }
   }
-  return ips.slice(0, MAX_CANDIDATES);
+  const sliced = ips.slice(0, MAX_CANDIDATES);
+  log(`最终待测候选 IP: ${sliced.length} 个`);
+  return sliced;
 }
 
 async function resolveSubdomainId(cfg) {
+  log(`正在查询 DNSHE 域名列表 (${cfg.domain})...`);
   const data = await dnsheApi(cfg, "subdomains", "list", "GET");
   const list = data.subdomains || data.data || [];
   const matched = list.find(
@@ -270,6 +295,7 @@ async function resolveSubdomainId(cfg) {
   if (!matched) {
     throw new Error(`未在 DNSHE 账号中找到域名: ${cfg.domain}`);
   }
+  log(`匹配到域名 ${cfg.domain} (ID: ${matched.id})`);
   return matched.id;
 }
 
@@ -281,12 +307,19 @@ function isTargetRecord(rec, recordName, domain) {
 }
 
 async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) {
+  log(`正在查询当前 DNS 解析记录...`);
   const listRes = await dnsheApi(cfg, "dns_records", "list", "GET", {
     subdomain_id: subdomainId,
   });
   const allRecords = listRes.records || listRes.data || [];
   const existing = allRecords.filter((r) =>
     isTargetRecord(r, cfg.record_name, cfg.domain)
+  );
+  log(
+    `当前 ${cfg.record_name} 匹配的 A/CNAME 记录 (${existing.length} 条): ` +
+      (existing.length > 0
+        ? existing.map((r) => `[${r.type}] ${r.content}`).join(", ")
+        : "无")
   );
 
   const existingSameType = existing.filter(
@@ -306,13 +339,14 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     .join(",");
 
   if (existingOtherType.length === 0 && currentSet === targetSet) {
+    log(`记录未发生变化，跳过 DNSHE 写入`);
     return { changed: false, summary: desiredContents.join(", ") };
   }
 
   for (const rec of existingOtherType) {
-    await dnsheApi(cfg, "dns_records", "delete", "POST", {
-      record_id: Number(rec.id || rec.record_id),
-    });
+    const rid = Number(rec.id || rec.record_id);
+    log(`删除旧类型记录 #${rid}: [${rec.type}] ${rec.content}`);
+    await dnsheApi(cfg, "dns_records", "delete", "POST", { record_id: rid });
   }
 
   const reusable = [...existingSameType];
@@ -320,14 +354,17 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     const content = desiredContents[i];
     if (i < reusable.length) {
       const rec = reusable[i];
+      const rid = Number(rec.id || rec.record_id);
       if (String(rec.content || "").trim().toLowerCase() !== content.toLowerCase()) {
+        log(`更新记录 #${rid}: [${desiredType}] ${rec.content} -> ${content}`);
         await dnsheApi(cfg, "dns_records", "update", "POST", {
-          record_id: Number(rec.id || rec.record_id),
+          record_id: rid,
           content,
           ttl: DEFAULT_TTL,
         });
       }
     } else {
+      log(`新建记录: ${cfg.record_name} [${desiredType}] -> ${content}`);
       await dnsheApi(cfg, "dns_records", "create", "POST", {
         subdomain_id: Number(subdomainId),
         name: cfg.record_name,
@@ -340,9 +377,9 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
 
   for (let i = desiredContents.length; i < reusable.length; i++) {
     const rec = reusable[i];
-    await dnsheApi(cfg, "dns_records", "delete", "POST", {
-      record_id: Number(rec.id || rec.record_id),
-    });
+    const rid = Number(rec.id || rec.record_id);
+    log(`清理多余旧记录 #${rid}: [${rec.type}] ${rec.content}`);
+    await dnsheApi(cfg, "dns_records", "delete", "POST", { record_id: rid });
   }
 
   return { changed: true, summary: desiredContents.join(", ") };
@@ -350,6 +387,8 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
 
 (async () => {
   const cfg = getArgs();
+  const fqdn = `${cfg.record_name}.${cfg.domain}`;
+  log(`任务启动 | 目标: ${fqdn} | 模式: ${cfg.mode} | 测速: ${cfg.enable_probe}`);
   try {
     if (!cfg.api_key || !cfg.api_secret) {
       throw new Error("请在插件参数中填写 DNSHE 的 api_key 和 api_secret");
@@ -362,6 +401,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
 
     if (desiredType === "CNAME") {
       const candidates = splitList(cfg.cname_target);
+      log(`候选 CNAME (${candidates.length} 个): ${candidates.join(", ")}`);
       if (candidates.length === 0) {
         throw new Error("CNAME 模式下请至少填写一个优选域名");
       }
@@ -372,9 +412,11 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         }
         desiredContents = [ranked[0].target];
         detailNote = `${ranked[0].median}ms`;
+        log(`最优 CNAME: ${ranked[0].target} (${detailNote})`);
       } else {
         desiredContents = [candidates[0]];
         detailNote = "直写";
+        log(`直接选用 CNAME: ${candidates[0]}`);
       }
     } else {
       const candidates = await fetchCandidateIps(cfg);
@@ -389,22 +431,23 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         const picked = ranked.slice(0, cfg.ip_count);
         desiredContents = picked.map((p) => p.target);
         detailNote = picked.map((p) => `${p.median}ms`).join("/");
+        log(`选出最优 IP: ${picked.map((p) => `${p.target}(${p.median}ms)`).join(", ")}`);
       } else {
         desiredContents = candidates.slice(0, cfg.ip_count);
         detailNote = "未测速";
+        log(`未测速直接选用 IP: ${desiredContents.join(", ")}`);
       }
     }
 
     const res = await syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents);
-    const fqdn = `${cfg.record_name}.${cfg.domain}`;
     const actionText = res.changed ? "已更新" : "无需变更";
     const msg = `${fqdn} [${desiredType}] -> ${res.summary} (${detailNote})`;
-    console.log(`[DNSHE] ${actionText}: ${msg}`);
+    log(`${actionText}: ${msg}`);
     $notification.post("DNSHE 优选 DNS", actionText, msg);
   } catch (err) {
     const errMsg = err && err.message ? err.message : String(err);
-    console.log(`[DNSHE] 更新失败: ${errMsg}`);
-    $notification.post("DNSHE 优选 DNS 失败", `${cfg.record_name}.${cfg.domain}`, errMsg);
+    log(`更新失败: ${errMsg}`);
+    $notification.post("DNSHE 优选 DNS 失败", fqdn, errMsg);
   } finally {
     $done();
   }
