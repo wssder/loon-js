@@ -1,8 +1,8 @@
 /**
  * DNSHE 优选 DNS 更新脚本 (适配 Loon 3.5.x + Cloudflare for SaaS)
  * 支持三种模式：
- *   - AUTO 模式：同时拉取候选 CNAME 列表与反代/优选 IP 池，统一本地直连 443 测速，谁最优写谁（CNAME 与 A 自动互斥切换）
- *   - CNAME 模式：一键切换单个优选 CNAME，或对逗号分隔的多个优选 CNAME 本地直连测速后自动择优写入
+ *   - AUTO 模式：同时拉取候选 CNAME 列表（支持域名或 .txt 链接）与反代/优选 IP 池，统一本地直连 443 测速，谁最优写谁（CNAME 与 A 自动互斥切换）
+ *   - CNAME 模式：一键切换单个优选 CNAME，或对多个优选 CNAME / 域名列表链接本地直连测速后自动择优写入
  *   - A 模式：从手动反代 IP 或自定义 API 拉取候选 IPv4，本地直连 443 探测择优写入 A 记录
  * 安全保护：仅操作目标 record_name 的 A / CNAME 记录，绝不触碰 TXT 验证记录。
  */
@@ -155,6 +155,87 @@ function splitList(text) {
     .split(/[\s,;|]+/)
     .map((s) => s.trim().replace(/\.+$/, ""))
     .filter(Boolean);
+}
+
+function isHttpUrl(str) {
+  return /^https?:\/\/\S+/i.test(String(str || "").trim());
+}
+
+function normalizeHostname(raw) {
+  let s = String(raw || "").trim();
+  if (!s || s.startsWith("#") || s.startsWith("//")) return "";
+  s = s.split("#")[0].split(/\s+/)[0].trim();
+  s = s.replace(/^https?:\/\//i, "");
+  s = s.split("/")[0];
+  s = s.replace(/:\d+$/, "");
+  s = s.replace(/\.+$/, "").toLowerCase();
+  return s;
+}
+
+function isValidHostname(host) {
+  if (!host || host.length < 3 || host.length > 253) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host);
+}
+
+function extractDomainList(text) {
+  if (!text) return [];
+  const seen = new Set();
+  const out = [];
+  const lines = String(text).split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+    const parts = trimmed.split(/[,;|]+/);
+    for (const part of parts) {
+      const host = normalizeHostname(part);
+      if (isValidHostname(host) && !seen.has(host)) {
+        seen.add(host);
+        out.push(host);
+      }
+    }
+  }
+  return out;
+}
+
+async function fetchCandidateCnames(cfg) {
+  const entries = splitList(cfg.cname_target);
+  const domains = [];
+  const seen = new Set();
+  const addDomain = (host) => {
+    if (isValidHostname(host) && !seen.has(host)) {
+      seen.add(host);
+      domains.push(host);
+      return true;
+    }
+    return false;
+  };
+
+  for (const entry of entries) {
+    if (isHttpUrl(entry)) {
+      log(`正在拉取优选域名列表: ${entry}`);
+      try {
+        const { body } = await httpRequest("GET", {
+          url: entry,
+          timeout: FETCH_TIMEOUT_MS,
+        });
+        const fetched = extractDomainList(body);
+        let added = 0;
+        for (const host of fetched) {
+          if (addDomain(host)) added++;
+        }
+        log(`域名列表获取: ${fetched.length} 个，去重后新增 ${added} 个`);
+      } catch (e) {
+        log(`拉取优选域名列表失败 (${entry}): ${e}`);
+      }
+    } else {
+      addDomain(normalizeHostname(entry));
+    }
+  }
+
+  const sliced = domains.slice(0, MAX_CANDIDATES);
+  log(`最终待测候选 CNAME: ${sliced.length} 个`);
+  return sliced;
 }
 
 function isTlsAlertReply(errStr) {
@@ -401,7 +482,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     let detailNote = "";
 
     if (cfg.mode === "AUTO") {
-      const cnameCandidates = splitList(cfg.cname_target);
+      const cnameCandidates = await fetchCandidateCnames(cfg);
       const ipCandidates = await fetchCandidateIps(cfg);
       const typeMap = new Map();
       cnameCandidates.forEach((c) => typeMap.set(c, "CNAME"));
@@ -436,10 +517,10 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         log(`AUTO 未测速直接选用: [${desiredType}] ${first}`);
       }
     } else if (desiredType === "CNAME") {
-      const candidates = splitList(cfg.cname_target);
+      const candidates = await fetchCandidateCnames(cfg);
       log(`候选 CNAME (${candidates.length} 个): ${candidates.join(", ")}`);
       if (candidates.length === 0) {
-        throw new Error("CNAME 模式下请至少填写一个优选域名");
+        throw new Error("CNAME 模式下请至少填写一个优选域名或域名列表链接");
       }
       if (candidates.length > 1 && cfg.enable_probe) {
         const ranked = await probeBatch(candidates);
