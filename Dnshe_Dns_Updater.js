@@ -450,9 +450,9 @@ async function probeTarget(target) {
   return { target, ok: true, median, jitter, score };
 }
 
-async function probeBatch(targets) {
+async function probeBatch(targets, allowPreScreen = true) {
   let finalists = targets;
-  if (targets.length > FINAL_CANDIDATES) {
+  if (allowPreScreen && targets.length > FINAL_CANDIDATES) {
     finalists = await preScreenBatch(targets);
     if (finalists.length === 0) return [];
   }
@@ -501,7 +501,7 @@ async function fetchCandidateIps(cfg) {
 
   for (const rawUrl of urls) {
     const url = resolveSourceUrl(rawUrl, localIsp);
-    const urlCarrierMatched = /[?&]carrier=(cm|cu|ct)/i.test(url);
+    const urlCarrierMatched = /[?&]carrier=(cm|cu|ct)(?:$|&)/i.test(url);
     log(`正在拉取优选 IP 接口: ${url}`);
     try {
       const { body } = await httpRequest("GET", {
@@ -682,18 +682,20 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     if (cfg.mode === "AUTO") {
       const cnameCandidates = await fetchCandidateCnames(cfg);
       const ipCandidates = await fetchCandidateIps(cfg);
+      const cnameList = cnameCandidates.slice(0, 20);
+      const ipList = ipCandidates.slice(0, PRE_PROBE_MAX_POOL);
       const typeMap = new Map();
-      const maxCnames = ipCandidates.length > 0 ? Math.min(cnameCandidates.length, 20) : cnameCandidates.length;
-      const maxIps = Math.max(0, PRE_PROBE_MAX_POOL - maxCnames);
-      cnameCandidates.slice(0, maxCnames).forEach((c) => typeMap.set(c, "CNAME"));
-      ipCandidates.slice(0, maxIps).forEach((ip) => typeMap.set(ip, "A"));
-      const allTargets = [...typeMap.keys()];
-      log(`AUTO 混合候选池: CNAME ${maxCnames} 个 + IP ${Math.min(ipCandidates.length, maxIps)} 个 = 共 ${allTargets.length} 个`);
-      if (allTargets.length === 0) {
+      cnameList.forEach((c) => typeMap.set(c, "CNAME"));
+      ipList.forEach((ip) => typeMap.set(ip, "A"));
+      log(`AUTO 候选汇总: CNAME ${cnameList.length} 个（直进精细测速）+ IP ${ipList.length} 个`);
+      if (cnameList.length === 0 && ipList.length === 0) {
         throw new Error("AUTO 模式下未提供任何候选 CNAME 或 IP");
       }
       if (cfg.enable_probe) {
-        const ranked = await probeBatch(allTargets);
+        const screenedIps = ipList.length > FINAL_CANDIDATES ? await preScreenBatch(ipList) : ipList;
+        const finalTargets = [...new Set([...cnameList, ...screenedIps])];
+        log(`进入最终 3 轮测速: CNAME ${cnameList.length} 个 + 筛后 IP ${screenedIps.length} 个 = 共 ${finalTargets.length} 个`);
+        const ranked = await probeBatch(finalTargets, false);
         if (ranked.length === 0) {
           throw new Error("全部候选 CNAME 和 IP 本地 443 探测均失败");
         }
@@ -710,7 +712,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
           log(`AUTO 最优胜出: [A] ${topIps.map((p) => `${p.target}(${p.median}ms)`).join(", ")}`);
         }
       } else {
-        const first = allTargets[0];
+        const first = (cnameList.length > 0 ? cnameList : ipList)[0];
         desiredType = typeMap.get(first) || "CNAME";
         desiredContents = [first];
         detailNote = "未测速";
@@ -723,7 +725,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         throw new Error("CNAME 模式下请至少填写一个优选域名或域名列表链接");
       }
       if (candidates.length > 1 && cfg.enable_probe) {
-        const ranked = await probeBatch(candidates);
+        const ranked = await probeBatch(candidates, false);
         if (ranked.length === 0) {
           throw new Error(`候选 CNAME 均不可达: ${candidates.join(", ")}`);
         }
