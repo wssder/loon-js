@@ -1,9 +1,9 @@
 /**
  * DNSHE 优选 DNS 更新脚本 (适配 Loon 3.5.x + Cloudflare for SaaS)
  * 支持三种模式：
- *   - AUTO 模式：同时拉取候选 CNAME 列表（支持域名或 .txt 链接）与反代/优选 IP 池，统一本地直连 443 测速，谁最优写谁（CNAME 与 A 自动互斥切换）
- *   - CNAME 模式：一键切换单个优选 CNAME，或对多个优选 CNAME / 域名列表链接本地直连测速后自动择优写入
- *   - A 模式：从手动反代 IP 或自定义 API 拉取候选 IPv4，本地直连 443 探测择优写入 A 记录
+ *   - AUTO 模式：同时拉取候选 CNAME（域名/链接）与多条优选 IP 接口，先识别本地运营商筛选，再经 1 轮初筛进前 15 个跑 3 轮精细测速择优写入
+ *   - CNAME 模式：支持单个/多个优选域名或域名列表链接，本地直连 443 测速择优写入
+ *   - A 模式：支持手动 IP 与多条优选 IP 接口，自动识别本地运营商筛选 + 两阶段测速择优写入 A 记录
  * 安全保护：仅操作目标 record_name 的 A / CNAME 记录，绝不触碰 TXT 验证记录。
  */
 
@@ -11,12 +11,17 @@ const DNSHE_API_BASE = "https://api005.dnshe.com/index.php";
 const DEFAULT_TTL = 600;
 const MIN_LATENCY_MS = 5;
 const MAX_LATENCY_MS = 1500;
+const PRE_PROBE_TIMEOUT_MS = 1800;
+const PRE_PROBE_CONCURRENCY = 10;
+const PRE_PROBE_MAX_POOL = 60;
+const FINAL_CANDIDATES = 15;
+const MAX_PER_SOURCE = 25;
 const PROBE_ROUNDS = 3;
 const PROBE_TIMEOUT_MS = 2500;
+const PROBE_CONCURRENCY = 5;
 const API_TIMEOUT_MS = 15000;
 const FETCH_TIMEOUT_MS = 12000;
-const MAX_CANDIDATES = 25;
-const PROBE_CONCURRENCY = 5;
+const ISP_TIMEOUT_MS = 5000;
 
 function log(msg) {
   console.log(`[DNSHE] ${msg}`);
@@ -150,6 +155,108 @@ function extractIpv4List(text) {
   return out;
 }
 
+function classifyIsp(text) {
+  const s = String(text || "");
+  if (!s) return null;
+  if (/移动|cmcc|china\s*mobile|cmi/i.test(s)) return "CMCC";
+  if (/联通|cucc|china\s*unicom|(?:^|[^a-z0-9])cu(?:$|[^a-z0-9])/i.test(s)) return "CU";
+  if (/电信|ctcc|china\s*telecom|(?:^|[^a-z0-9])ct(?:$|[^a-z0-9])/i.test(s)) return "CT";
+  return null;
+}
+
+function ispLabel(isp) {
+  if (isp === "CMCC") return "移动 (CMCC)";
+  if (isp === "CU") return "联通 (CU)";
+  if (isp === "CT") return "电信 (CT)";
+  return "未知";
+}
+
+async function detectLocalIsp() {
+  const probes = [
+    { url: "https://myip.ipip.net", name: "ipip.net" },
+    { url: "http://ip-api.com/json/?lang=zh-CN", name: "ip-api" },
+  ];
+  for (const p of probes) {
+    try {
+      const { body } = await httpRequest("GET", {
+        url: p.url,
+        node: "DIRECT",
+        timeout: ISP_TIMEOUT_MS,
+      });
+      const isp = classifyIsp(body);
+      if (isp) {
+        log(`本地直连运营商识别成功 (${p.name}): ${ispLabel(isp)}`);
+        return isp;
+      }
+    } catch (e) {
+      log(`运营商识别请求失败 (${p.name}): ${e}`);
+    }
+  }
+  log(`未能识别本地运营商，将使用全部候选 IP`);
+  return null;
+}
+
+function extractIpv4Entries(text) {
+  if (!text) return [];
+  const raw = String(text).trim();
+  const seen = new Set();
+  const out = [];
+  const pushEntry = (ip, isp) => {
+    if (isValidIpv4(ip) && !seen.has(ip)) {
+      seen.add(ip);
+      out.push({ ip, isp: isp || null });
+    }
+  };
+
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw);
+      const walk = (node, inheritedIsp) => {
+        if (!node) return;
+        if (Array.isArray(node)) {
+          node.forEach((item) => walk(item, inheritedIsp));
+          return;
+        }
+        if (typeof node === "object") {
+          let objIsp = inheritedIsp || null;
+          for (const k of Object.keys(node)) {
+            if (typeof node[k] === "string") {
+              const detected = classifyIsp(node[k]);
+              if (detected) objIsp = detected;
+            }
+          }
+          for (const k of Object.keys(node)) {
+            const v = node[k];
+            if (typeof v === "string") {
+              const ips = v.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || [];
+              ips.forEach((ip) => pushEntry(ip, objIsp));
+            } else if (v && typeof v === "object") {
+              walk(v, objIsp || classifyIsp(k));
+            }
+          }
+        }
+      };
+      walk(parsed, null);
+      if (out.length > 0) return out;
+    } catch (_) {
+      // Fall through to line-based parsing
+    }
+  }
+
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+    const ips = trimmed.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g);
+    if (!ips) continue;
+    const lineIsp = classifyIsp(trimmed);
+    for (const ip of ips) {
+      pushEntry(ip, lineIsp);
+    }
+  }
+  return out;
+}
+
 function splitList(text) {
   return String(text || "")
     .split(/[\s,;|]+/)
@@ -222,9 +329,10 @@ async function fetchCandidateCnames(cfg) {
         const fetched = extractDomainList(body);
         let added = 0;
         for (const host of fetched) {
+          if (added >= MAX_PER_SOURCE) break;
           if (addDomain(host)) added++;
         }
-        log(`域名列表获取: ${fetched.length} 个，去重后新增 ${added} 个`);
+        log(`域名列表获取: ${fetched.length} 个，纳入候选 ${added} 个`);
       } catch (e) {
         log(`拉取优选域名列表失败 (${entry}): ${e}`);
       }
@@ -233,8 +341,8 @@ async function fetchCandidateCnames(cfg) {
     }
   }
 
-  const sliced = domains.slice(0, MAX_CANDIDATES);
-  log(`最终待测候选 CNAME: ${sliced.length} 个`);
+  const sliced = domains.slice(0, PRE_PROBE_MAX_POOL);
+  log(`候选 CNAME 汇总: ${sliced.length} 个`);
   return sliced;
 }
 
@@ -263,14 +371,14 @@ function isHardFailure(errStr) {
   );
 }
 
-function probeOnce(target) {
+function probeOnce(target, timeoutMs = PROBE_TIMEOUT_MS) {
   return new Promise((resolve) => {
     const start = Date.now();
     $httpClient.get(
       {
         url: `https://${target}/cdn-cgi/trace`,
         node: "DIRECT",
-        timeout: PROBE_TIMEOUT_MS,
+        timeout: timeoutMs,
       },
       (error, response, body) => {
         const latency = Date.now() - start;
@@ -299,11 +407,31 @@ function probeOnce(target) {
   });
 }
 
+async function preScreenBatch(targets) {
+  const pool = targets.slice(0, PRE_PROBE_MAX_POOL);
+  log(`阶段 1 快速初筛: 共 ${pool.length} 个候选（1 轮，超时 ${PRE_PROBE_TIMEOUT_MS}ms）...`);
+  const results = [];
+  for (let i = 0; i < pool.length; i += PRE_PROBE_CONCURRENCY) {
+    const chunk = pool.slice(i, i + PRE_PROBE_CONCURRENCY);
+    const chunkRes = await Promise.all(
+      chunk.map(async (target) => {
+        const res = await probeOnce(target, PRE_PROBE_TIMEOUT_MS);
+        return { target, ...res };
+      })
+    );
+    results.push(...chunkRes);
+  }
+  const passed = results.filter((r) => r.ok).sort((a, b) => a.latency - b.latency);
+  const finalists = passed.slice(0, FINAL_CANDIDATES).map((r) => r.target);
+  log(`初筛完成: 可用 ${passed.length}/${pool.length}，选出前 ${finalists.length} 个进入 3 轮精细测速`);
+  return finalists;
+}
+
 async function probeTarget(target) {
   const samples = [];
   let lastReason = "";
   for (let i = 0; i < PROBE_ROUNDS; i++) {
-    const res = await probeOnce(target);
+    const res = await probeOnce(target, PROBE_TIMEOUT_MS);
     if (res.ok) {
       samples.push(res.latency);
     } else if (res.reason) {
@@ -323,47 +451,95 @@ async function probeTarget(target) {
 }
 
 async function probeBatch(targets) {
-  log(`开始本地直连 443 测速，共 ${targets.length} 个候选（每项 ${PROBE_ROUNDS} 轮）...`);
+  let finalists = targets;
+  if (targets.length > FINAL_CANDIDATES) {
+    finalists = await preScreenBatch(targets);
+    if (finalists.length === 0) return [];
+  }
+  log(`阶段 2 精细测速: 共 ${finalists.length} 个候选（每项 ${PROBE_ROUNDS} 轮）...`);
   const results = [];
-  for (let i = 0; i < targets.length; i += PROBE_CONCURRENCY) {
-    const chunk = targets.slice(i, i + PROBE_CONCURRENCY);
+  for (let i = 0; i < finalists.length; i += PROBE_CONCURRENCY) {
+    const chunk = finalists.slice(i, i + PROBE_CONCURRENCY);
     const chunkRes = await Promise.all(chunk.map((t) => probeTarget(t)));
     results.push(...chunkRes);
   }
   const passed = results.filter((r) => r.ok).sort((a, b) => a.score - b.score);
-  log(`测速完成：可用 ${passed.length}/${targets.length}`);
+  log(`精细测速完成: 可用 ${passed.length}/${finalists.length}`);
   return passed;
 }
 
 async function fetchCandidateIps(cfg) {
-  let ips = extractIpv4List(cfg.manual_ips);
-  if (ips.length > 0) {
-    log(`手动候选 IP: ${ips.length} 个`);
+  const manual = extractIpv4List(cfg.manual_ips);
+  if (manual.length > 0) {
+    log(`手动候选 IP: ${manual.length} 个`);
   }
-  if (cfg.custom_api) {
-    log(`正在拉取优选 IP 接口: ${cfg.custom_api}`);
+
+  const urls = splitList(cfg.custom_api).filter(isHttpUrl);
+  const localIsp = urls.length > 0 ? await detectLocalIsp() : null;
+
+  const matched = [];
+  const untagged = [];
+  const other = [];
+  const seen = new Set(manual);
+
+  for (const url of urls) {
+    log(`正在拉取优选 IP 接口: ${url}`);
     try {
       const { body } = await httpRequest("GET", {
-        url: cfg.custom_api,
+        url,
         timeout: FETCH_TIMEOUT_MS,
       });
-      const apiIps = extractIpv4List(body);
-      const seen = new Set(ips);
-      let added = 0;
-      for (const ip of apiIps) {
-        if (!seen.has(ip)) {
-          seen.add(ip);
-          ips.push(ip);
-          added++;
+      const entries = extractIpv4Entries(body);
+      let mCount = 0;
+      let uCount = 0;
+      let oCount = 0;
+      for (const item of entries) {
+        if (seen.has(item.ip)) continue;
+        if (localIsp) {
+          if (item.isp === localIsp) {
+            if (mCount < MAX_PER_SOURCE) {
+              seen.add(item.ip);
+              matched.push(item.ip);
+              mCount++;
+            }
+          } else if (!item.isp) {
+            if (uCount < MAX_PER_SOURCE) {
+              seen.add(item.ip);
+              untagged.push(item.ip);
+              uCount++;
+            }
+          } else {
+            if (oCount < MAX_PER_SOURCE) {
+              seen.add(item.ip);
+              other.push(item.ip);
+              oCount++;
+            }
+          }
+        } else {
+          if (uCount < MAX_PER_SOURCE) {
+            seen.add(item.ip);
+            untagged.push(item.ip);
+            uCount++;
+          }
         }
       }
-      log(`接口获取 IP: ${apiIps.length} 个，去重后新增 ${added} 个`);
+      if (localIsp) {
+        log(`接口解析 ${entries.length} 个 IP: 匹配 ${localIsp} ${mCount} 个，无标签通用 ${uCount} 个，其他运营商 ${oCount} 个`);
+      } else {
+        log(`接口解析 ${entries.length} 个 IP，纳入候选 ${uCount} 个`);
+      }
     } catch (e) {
-      log(`拉取 custom_api 失败: ${e}`);
+      log(`拉取优选 IP 接口失败 (${url}): ${e}`);
     }
   }
-  const sliced = ips.slice(0, MAX_CANDIDATES);
-  log(`最终待测候选 IP: ${sliced.length} 个`);
+
+  let combined = [...manual, ...matched, ...untagged];
+  if (combined.length === 0 && other.length > 0) {
+    log(`当前运营商无匹配 IP，回退使用其他运营商候选 (${other.length} 个)`);
+    combined = other;
+  }
+  const sliced = combined.slice(0, PRE_PROBE_MAX_POOL);
+  log(`候选 IP 汇总: ${sliced.length} 个`);
   return sliced;
 }
 
@@ -485,10 +661,12 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
       const cnameCandidates = await fetchCandidateCnames(cfg);
       const ipCandidates = await fetchCandidateIps(cfg);
       const typeMap = new Map();
-      cnameCandidates.forEach((c) => typeMap.set(c, "CNAME"));
-      ipCandidates.forEach((ip) => typeMap.set(ip, "A"));
+      const maxCnames = ipCandidates.length > 0 ? Math.min(cnameCandidates.length, 20) : cnameCandidates.length;
+      const maxIps = Math.max(0, PRE_PROBE_MAX_POOL - maxCnames);
+      cnameCandidates.slice(0, maxCnames).forEach((c) => typeMap.set(c, "CNAME"));
+      ipCandidates.slice(0, maxIps).forEach((ip) => typeMap.set(ip, "A"));
       const allTargets = [...typeMap.keys()];
-      log(`AUTO 混合候选: CNAME ${cnameCandidates.length} 个 + IP ${ipCandidates.length} 个`);
+      log(`AUTO 混合候选池: CNAME ${maxCnames} 个 + IP ${Math.min(ipCandidates.length, maxIps)} 个 = 共 ${allTargets.length} 个`);
       if (allTargets.length === 0) {
         throw new Error("AUTO 模式下未提供任何候选 CNAME 或 IP");
       }
