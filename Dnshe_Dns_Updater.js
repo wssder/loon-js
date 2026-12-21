@@ -259,7 +259,7 @@ function extractIpv4Entries(text) {
 
 function splitList(text) {
   return String(text || "")
-    .split(/[\s,;|]+/)
+    .split(/[\s,，;；|]+/)
     .map((s) => s.trim().replace(/\.+$/, ""))
     .filter(Boolean);
 }
@@ -468,6 +468,23 @@ async function probeBatch(targets) {
   return passed;
 }
 
+function resolveSourceUrl(url, localIsp) {
+  let u = String(url || "").trim();
+  const carrierMap = { CMCC: "cm", CU: "cu", CT: "ct" };
+  const m = /^https?:\/\/ip\.v2too\.top(\/[^?#]*)?(\?[^#]*)?/i.exec(u);
+  if (m) {
+    const path = m[1] || "/";
+    const query = m[2] || "";
+    if (path === "/" || path === "") {
+      u = `https://ip.v2too.top/api/nodes${query}`;
+    }
+    if (localIsp && carrierMap[localIsp] && !/[?&]carrier=/i.test(u)) {
+      u += (u.includes("?") ? "&" : "?") + `carrier=${carrierMap[localIsp]}`;
+    }
+  }
+  return u;
+}
+
 async function fetchCandidateIps(cfg) {
   const manual = extractIpv4List(cfg.manual_ips);
   if (manual.length > 0) {
@@ -482,14 +499,19 @@ async function fetchCandidateIps(cfg) {
   const other = [];
   const seen = new Set(manual);
 
-  for (const url of urls) {
+  for (const rawUrl of urls) {
+    const url = resolveSourceUrl(rawUrl, localIsp);
+    const urlCarrierMatched = /[?&]carrier=(cm|cu|ct)/i.test(url);
     log(`正在拉取优选 IP 接口: ${url}`);
     try {
       const { body } = await httpRequest("GET", {
         url,
         timeout: FETCH_TIMEOUT_MS,
       });
-      const entries = extractIpv4Entries(body);
+      const entries = extractIpv4Entries(body).map((item) => ({
+        ip: item.ip,
+        isp: item.isp || (urlCarrierMatched ? localIsp : null),
+      }));
       let mCount = 0;
       let uCount = 0;
       let oCount = 0;
