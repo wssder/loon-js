@@ -1,5 +1,5 @@
 #!name=DNSHE 优选 DNS 更新
-#!desc=配合 Cloudflare for SaaS，在 Loon 内自动或手动切换 DNSHE 的优选 CNAME 或反代 IP（A 记录），支持多源拉取、自动识别运营商筛选与两阶段测速，不动 TXT 验证记录。
+#!desc=配合 Cloudflare for SaaS，在 Loon 内自动或手动切换 DNSHE 的优选 CNAME 或反代 IP（A 记录），支持多源并发拉取、自动识别运营商筛选与两阶段测速，不动 TXT 验证记录。
 #!author=wssder
 #!homepage=https://github.com/wssder/loon-js
 #!icon=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Cloudflare.png
@@ -10,7 +10,7 @@ cname_target = input, "saas.sin.fan,cf.090227.xyz,cloudflare.182682.xyz,cmcc.877
 custom_api = input, "", tag=反代/优选 IP 接口, desc=AUTO/A 模式下自动拉取 IPv4 列表的 URL，支持多条链接用英文逗号(,)分隔（可留空），自动按本地运营商筛选
 manual_ips = input, "", tag=手动候选 IP, desc=AUTO/A 模式下手动填入的候选 IPv4，多个用英文逗号(,)分隔
 ip_count = select, "1", "2", "3", tag=写入 IP 数量, desc=仅在写入 A 记录时生效，建议选 1 避免轮询到慢节点
-enable_probe = switch, true, tag=开启本地 443 测速, desc=先 1 轮初筛再选前 15 个跑 3 轮精细测速；关闭则直接取第一条
+enable_probe = switch, true, tag=开启本地 443 测速, desc=IP 先 1 轮初筛进前 15 个，与 CNAME 统一跑 6 轮精细测速（去首轮与极值）；关闭则直接取第一条
 api_key = input, "", tag=DNSHE API Key, desc=在 DNSHE 免费域名页底部「API 管理」创建（cfsd_ 开头）
 api_secret = input, "", tag=DNSHE API Secret, desc=创建 API Key 时生成的 Secret
 domain = input, "doctorqin.bbroot.com", tag=DNSHE 域名, desc=你在 DNSHE 领取的域名
