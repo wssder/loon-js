@@ -780,7 +780,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
 
     if (cfg.mode === "AUTO") {
       const localIsp = await detectLocalIsp();
-      let handledByCtManual = false;
+      let autoHandled = false;
 
       if (localIsp === "CT") {
         const manualIps = parseManualIps(cfg.manual_ips);
@@ -795,7 +795,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
               desiredContents = picked.map((p) => p.target);
               detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
               log(`AUTO 电信手动 IP 可用，直接采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
-              handledByCtManual = true;
+              autoHandled = true;
             } else {
               log(`AUTO 电信手动 IP 均不可达，自动回退到 CNAME 与接口 IP 混合测速...`);
             }
@@ -804,16 +804,68 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
             desiredContents = manualIps.slice(0, cfg.ip_count);
             detailNote = "电信手动直写";
             log(`AUTO 电信未测速直接采用手动 IP: [A] ${desiredContents.join(", ")}`);
-            handledByCtManual = true;
+            autoHandled = true;
           }
         } else {
           log(`AUTO 检测到电信 (CT)，但未填写手动 IP，将使用 CNAME 与接口 IP 混合测速`);
         }
-      } else if (localIsp === "CMCC" || localIsp === "CU") {
-        log(`AUTO 检测到${ispLabel(localIsp)}，按规则不使用手动 IP，仅对 CNAME 与接口 IP 混合测速`);
+      } else if (localIsp === "CMCC") {
+        log(`AUTO 检测到移动 (CMCC)，按规则禁用手动 IP，优先使用优选域名`);
+        const cnameList = await fetchCandidateCnames(cfg);
+        if (cnameList.length > 0) {
+          if (cfg.enable_probe) {
+            const rankedCname = await probeBatch(cnameList, false);
+            if (rankedCname.length > 0) {
+              logTopRankings(rankedCname, null);
+              const winner = rankedCname[0];
+              desiredType = "CNAME";
+              desiredContents = [winner.target];
+              detailNote = `均${winner.avg}ms/综${winner.score}`;
+              log(`AUTO 移动优选域名可用，直接采用: [CNAME] ${winner.target} (${detailNote})`);
+              autoHandled = true;
+            } else {
+              log(`AUTO 移动优选域名均不可达，自动回退到接口 IP 测速...`);
+            }
+          } else {
+            desiredType = "CNAME";
+            desiredContents = [cnameList[0]];
+            detailNote = "移动域名直写";
+            log(`AUTO 移动未测速直接采用优选域名: [CNAME] ${cnameList[0]}`);
+            autoHandled = true;
+          }
+        } else {
+          log(`AUTO 检测到移动 (CMCC)，但未填写优选域名，直接回退到接口 IP 测速...`);
+        }
+
+        if (!autoHandled) {
+          const { apiIps } = await fetchCandidateIps(cfg, localIsp, false);
+          if (apiIps.length === 0) {
+            throw new Error("AUTO 移动回退接口 IP 失败：未获取到候选 IP");
+          }
+          if (cfg.enable_probe) {
+            const rankedIps = await probeBatch(apiIps, true);
+            if (rankedIps.length === 0) {
+              throw new Error("AUTO 移动优选域名与接口 IP 探测均失败");
+            }
+            logTopRankings(rankedIps, null);
+            const picked = rankedIps.slice(0, cfg.ip_count);
+            desiredType = "A";
+            desiredContents = picked.map((p) => p.target);
+            detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+            log(`AUTO 移动回退选用接口 IP: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+          } else {
+            desiredType = "A";
+            desiredContents = apiIps.slice(0, cfg.ip_count);
+            detailNote = "移动回退IP直写";
+            log(`AUTO 移动未测速回退选用 IP: [A] ${desiredContents.join(", ")}`);
+          }
+          autoHandled = true;
+        }
+      } else if (localIsp === "CU") {
+        log(`AUTO 检测到联通 (CU)，按规则不使用手动 IP，仅对 CNAME 与接口 IP 混合测速`);
       }
 
-      if (!handledByCtManual) {
+      if (!autoHandled) {
         const [cnameList, ipBundle] = await Promise.all([
           fetchCandidateCnames(cfg),
           fetchCandidateIps(cfg, localIsp, false),
