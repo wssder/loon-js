@@ -68,7 +68,8 @@ function getArgs() {
     mode: String(parsed.mode || "AUTO").trim().toUpperCase(),
     cname_target: String(parsed.cname_target || "saas.sin.fan").trim(),
     custom_api: String(parsed.custom_api || "").trim(),
-    manual_ips: String(parsed.manual_ips || "").trim(),
+    ct_manual_ips: String(parsed.ct_manual_ips !== undefined ? parsed.ct_manual_ips : parsed.manual_ips || "").trim(),
+    cmcc_manual_ips: String(parsed.cmcc_manual_ips || "").trim(),
     ip_count: toInt(parsed.ip_count, 1, 1, 5),
     enable_probe: toBool(parsed.enable_probe, true),
     api_key: String(parsed.api_key || "").trim(),
@@ -591,8 +592,8 @@ function resolveSourceUrl(url, localIsp) {
   return u;
 }
 
-async function fetchCandidateIps(cfg, preDetectedIsp = undefined, includeManual = true) {
-  const manual = includeManual ? parseManualIps(cfg.manual_ips) : [];
+async function fetchCandidateIps(cfg, preDetectedIsp = undefined, includeManual = false) {
+  const manual = includeManual ? parseManualIps(`${cfg.ct_manual_ips},${cfg.cmcc_manual_ips}`) : [];
   if (manual.length > 0) {
     log(`手动候选 IP: ${manual.length} 个`);
   }
@@ -783,7 +784,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
       let autoHandled = false;
 
       if (localIsp === "CT") {
-        const manualIps = parseManualIps(cfg.manual_ips);
+        const manualIps = parseManualIps(cfg.ct_manual_ips);
         if (manualIps.length > 0) {
           log(`AUTO 检测到电信 (CT)，优先使用手动 IP（共 ${manualIps.length} 个）`);
           if (cfg.enable_probe) {
@@ -810,7 +811,34 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
           log(`AUTO 检测到电信 (CT)，但未填写手动 IP，将使用 CNAME 与接口 IP 混合测速`);
         }
       } else if (localIsp === "CMCC") {
-        log(`AUTO 检测到移动 (CMCC)，按规则禁用手动 IP，优先使用优选域名`);
+        const cmccManualIps = parseManualIps(cfg.cmcc_manual_ips);
+        if (cmccManualIps.length > 0) {
+          log(`AUTO 检测到移动 (CMCC)，优先使用移动手动 IP（共 ${cmccManualIps.length} 个）`);
+          if (cfg.enable_probe) {
+            const rankedManual = await probeBatch(cmccManualIps, false);
+            if (rankedManual.length > 0) {
+              logTopRankings(rankedManual, null);
+              const picked = rankedManual.slice(0, cfg.ip_count);
+              desiredType = "A";
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              log(`AUTO 移动手动 IP 可用，直接采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+              autoHandled = true;
+            } else {
+              log(`AUTO 移动手动 IP 均不可达，回退到优选域名...`);
+            }
+          } else {
+            desiredType = "A";
+            desiredContents = cmccManualIps.slice(0, cfg.ip_count);
+            detailNote = "移动手动直写";
+            log(`AUTO 移动未测速直接采用手动 IP: [A] ${desiredContents.join(", ")}`);
+            autoHandled = true;
+          }
+        } else {
+          log(`AUTO 检测到移动 (CMCC)，未填写移动手动 IP，直接使用优选域名`);
+        }
+
+        if (!autoHandled) {
         const cnameList = await fetchCandidateCnames(cfg);
         if (cnameList.length > 0) {
           if (cfg.enable_probe) {
@@ -860,6 +888,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
             log(`AUTO 移动未测速回退选用 IP: [A] ${desiredContents.join(", ")}`);
           }
           autoHandled = true;
+        }
         }
       } else if (localIsp === "CU") {
         log(`AUTO 检测到联通 (CU)，按规则不使用手动 IP，仅对 CNAME 与接口 IP 混合测速`);
@@ -928,10 +957,20 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         log(`直接选用 CNAME: ${candidates[0]}`);
       }
     } else if (cfg.mode === "MANUAL") {
-      const manualIps = parseManualIps(cfg.manual_ips);
-      log(`MANUAL 仅手动 IP 模式，共 ${manualIps.length} 个候选: ${manualIps.join(", ") || "无"}`);
+      const localIsp = await detectLocalIsp();
+      const ctIps = parseManualIps(cfg.ct_manual_ips);
+      const cmccIps = parseManualIps(cfg.cmcc_manual_ips);
+      let manualIps = [];
+      if (localIsp === "CMCC") {
+        manualIps = cmccIps.length > 0 ? cmccIps : ctIps;
+      } else if (localIsp === "CT") {
+        manualIps = ctIps.length > 0 ? ctIps : cmccIps;
+      } else {
+        manualIps = [...new Set([...cmccIps, ...ctIps])];
+      }
+      log(`MANUAL 仅手动 IP 模式 (${ispLabel(localIsp)})，共 ${manualIps.length} 个候选: ${manualIps.join(", ") || "无"}`);
       if (manualIps.length === 0) {
-        throw new Error("MANUAL 模式下请在手动候选 IP 中填写至少一个 IP 或 CIDR 网段");
+        throw new Error("MANUAL 模式下请在电信或移动手动 IP 中填写至少一个 IP 或 CIDR 网段");
       }
       if (manualIps.length > 1 && cfg.enable_probe) {
         const ranked = await probeBatch(manualIps, false);
