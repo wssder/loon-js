@@ -686,12 +686,17 @@ function loadRunState(fqdn) {
     }
     const lastRunAt = Number(parsed.lastRunAt || 0);
     const isShortRerun = lastRunAt > 0 && now - lastRunAt <= SHORT_RERUN_WINDOW_MS;
+    const lastWinner = String(parsed.lastWinner || "");
     if (!isShortRerun) {
-      return { lastRunAt, lastWinner: String(parsed.lastWinner || ""), cooldowns: {}, isShortRerun: false };
+      return { lastRunAt, lastWinner, cooldowns: {}, isShortRerun: false };
+    }
+    if (lastWinner && !(activeCooldowns[lastWinner] > now)) {
+      activeCooldowns[lastWinner] = now + COOLDOWN_MS;
+      log(`短时重复运行，直接避让上一轮节点 ${lastWinner}（30 分钟内不再测速）`);
     }
     return {
       lastRunAt,
-      lastWinner: String(parsed.lastWinner || ""),
+      lastWinner,
       cooldowns: activeCooldowns,
       isShortRerun: true,
     };
@@ -700,26 +705,19 @@ function loadRunState(fqdn) {
   }
 }
 
-function applyRerunCooldown(ranked, runState) {
-  if (!runState || !runState.isShortRerun || ranked.length <= 1) return ranked;
+function filterOutCooldown(targets, runState, label) {
+  if (!runState || !runState.isShortRerun || targets.length === 0) return targets;
   const now = Date.now();
-  if (runState.lastWinner && !runState.cooldowns[runState.lastWinner]) {
-    const firstAvailable = ranked.find((r) => !(runState.cooldowns[r.target] > now));
-    if (firstAvailable && firstAvailable.target === runState.lastWinner) {
-      runState.cooldowns[runState.lastWinner] = now + COOLDOWN_MS;
-      log(`短时重复运行，可用 #1 仍为 ${runState.lastWinner}，已临时避让 30 分钟`);
+  const filtered = targets.filter((t) => !(runState.cooldowns[t] > now));
+  const skippedCount = targets.length - filtered.length;
+  if (skippedCount > 0) {
+    if (filtered.length > 0) {
+      log(`测速前避让(${label}): 已跳过 ${skippedCount} 个近期节点，剩余 ${filtered.length} 个`);
+      return filtered;
     }
+    log(`测速前避让(${label}): 候选全部在避让期内，保留原列表兜底`);
   }
-  const filtered = ranked.filter((r) => !(runState.cooldowns[r.target] > now));
-  const skippedCount = ranked.length - filtered.length;
-  if (filtered.length > 0 && skippedCount > 0) {
-    log(`避让生效: 跳过 ${skippedCount} 个近期已用节点，改从剩余 ${filtered.length} 个中选优`);
-    return filtered;
-  }
-  if (filtered.length === 0) {
-    log(`全部可用节点均在避让期内，本次回退保留原排名`);
-  }
-  return ranked;
+  return targets;
 }
 
 function saveRunState(fqdn, runState, winnerTarget) {
@@ -916,14 +914,13 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         }
 
         if (!autoHandled) {
-        const cnameList = await fetchCandidateCnames(cfg);
+        const cnameList = filterOutCooldown(await fetchCandidateCnames(cfg), runState, "移动 CNAME");
         if (cnameList.length > 0) {
           if (cfg.enable_probe) {
             const rankedCname = await probeBatch(cnameList, false);
             if (rankedCname.length > 0) {
-              const effectiveCname = applyRerunCooldown(rankedCname, runState);
-              logTopRankings(effectiveCname, null);
-              const winner = effectiveCname[0];
+              logTopRankings(rankedCname, null);
+              const winner = rankedCname[0];
               desiredType = "CNAME";
               desiredContents = [winner.target];
               detailNote = `均${winner.avg}ms/综${winner.score}`;
@@ -944,7 +941,8 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         }
 
         if (!autoHandled) {
-          const { apiIps } = await fetchCandidateIps(cfg, localIsp, false);
+          const apiBundle = await fetchCandidateIps(cfg, localIsp, false);
+          const apiIps = filterOutCooldown(apiBundle.apiIps, runState, "移动接口 IP");
           if (apiIps.length === 0) {
             throw new Error("AUTO 移动回退接口 IP 失败：未获取到候选 IP");
           }
@@ -953,9 +951,8 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
             if (rankedIps.length === 0) {
               throw new Error("AUTO 移动优选域名与接口 IP 探测均失败");
             }
-            const effectiveIps = applyRerunCooldown(rankedIps, runState);
-            logTopRankings(effectiveIps, null);
-            const picked = effectiveIps.slice(0, cfg.ip_count);
+            logTopRankings(rankedIps, null);
+            const picked = rankedIps.slice(0, cfg.ip_count);
             desiredType = "A";
             desiredContents = picked.map((p) => p.target);
             detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
@@ -978,32 +975,33 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
           fetchCandidateCnames(cfg),
           fetchCandidateIps(cfg, localIsp, false),
         ]);
-        const { apiIps } = ipBundle;
+        const filteredCnames = filterOutCooldown(cnameList, runState, "CNAME");
+        const filteredApiIps = filterOutCooldown(ipBundle.apiIps, runState, "接口 IP");
+        const apiIps = filteredApiIps;
         const typeMap = new Map();
-        cnameList.forEach((c) => typeMap.set(c, "CNAME"));
+        filteredCnames.forEach((c) => typeMap.set(c, "CNAME"));
         apiIps.forEach((ip) => typeMap.set(ip, "A"));
-        log(`AUTO 候选汇总: CNAME ${cnameList.length} 个（直进精细测速）+ 接口 IP ${apiIps.length} 个`);
-        if (cnameList.length === 0 && apiIps.length === 0) {
+        log(`AUTO 候选汇总: CNAME ${filteredCnames.length} 个（直进精细测速）+ 接口 IP ${apiIps.length} 个`);
+        if (filteredCnames.length === 0 && apiIps.length === 0) {
           throw new Error("AUTO 模式下未提供任何候选 CNAME 或接口 IP");
         }
         if (cfg.enable_probe) {
           const screenedApiIps = apiIps.length > FINAL_CANDIDATES ? await preScreenBatch(apiIps) : apiIps;
-          const finalTargets = [...new Set([...cnameList, ...screenedApiIps])];
-          log(`进入最终 6 轮测速: CNAME ${cnameList.length} 个 + 筛后 IP ${screenedApiIps.length} 个 = 共 ${finalTargets.length} 个`);
+          const finalTargets = [...new Set([...filteredCnames, ...screenedApiIps])];
+          log(`进入最终 6 轮测速: CNAME ${filteredCnames.length} 个 + 筛后 IP ${screenedApiIps.length} 个 = 共 ${finalTargets.length} 个`);
           const ranked = await probeBatch(finalTargets, false);
           if (ranked.length === 0) {
             throw new Error("全部候选 CNAME 和接口 IP 本地 443 探测均失败");
           }
-          const effectiveRanked = applyRerunCooldown(ranked, runState);
-          logTopRankings(effectiveRanked, typeMap);
-          const winner = effectiveRanked[0];
+          logTopRankings(ranked, typeMap);
+          const winner = ranked[0];
           desiredType = typeMap.get(winner.target) || "CNAME";
           if (desiredType === "CNAME") {
             desiredContents = [winner.target];
             detailNote = `均${winner.avg}ms/综${winner.score}`;
             log(`AUTO 最优胜出: [CNAME] ${winner.target} (${detailNote})`);
           } else {
-            const topIps = effectiveRanked.filter((r) => typeMap.get(r.target) === "A").slice(0, cfg.ip_count);
+            const topIps = ranked.filter((r) => typeMap.get(r.target) === "A").slice(0, cfg.ip_count);
             desiredContents = topIps.map((p) => p.target);
             detailNote = topIps.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
             log(`AUTO 最优胜出: [A] ${topIps.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
@@ -1017,7 +1015,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         }
       }
     } else if (desiredType === "CNAME") {
-      const candidates = await fetchCandidateCnames(cfg);
+      const candidates = filterOutCooldown(await fetchCandidateCnames(cfg), runState, "CNAME");
       log(`候选 CNAME (${candidates.length} 个): ${candidates.join(", ")}`);
       if (candidates.length === 0) {
         throw new Error("CNAME 模式下请至少填写一个优选域名或域名列表链接");
@@ -1027,11 +1025,10 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         if (ranked.length === 0) {
           throw new Error(`候选 CNAME 均不可达: ${candidates.join(", ")}`);
         }
-        const effectiveRanked = applyRerunCooldown(ranked, runState);
-        logTopRankings(effectiveRanked, null);
-        desiredContents = [effectiveRanked[0].target];
-        detailNote = `均${effectiveRanked[0].avg}ms/综${effectiveRanked[0].score}`;
-        log(`最优 CNAME: ${effectiveRanked[0].target} (${detailNote})`);
+        logTopRankings(ranked, null);
+        desiredContents = [ranked[0].target];
+        detailNote = `均${ranked[0].avg}ms/综${ranked[0].score}`;
+        log(`最优 CNAME: ${ranked[0].target} (${detailNote})`);
       } else {
         desiredContents = [candidates[0]];
         detailNote = "直写";
@@ -1071,7 +1068,8 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         log(`MANUAL 直接选用 IP: ${desiredContents.join(", ")}`);
       }
     } else {
-      const { apiIps } = await fetchCandidateIps(cfg, undefined, false);
+      const apiBundle = await fetchCandidateIps(cfg, undefined, false);
+      const apiIps = filterOutCooldown(apiBundle.apiIps, runState, "A 接口 IP");
       if (apiIps.length === 0) {
         throw new Error("A 模式下未获取到接口候选 IP，请检查 custom_api");
       }
@@ -1080,9 +1078,8 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         if (ranked.length === 0) {
           throw new Error("接口候选 IP 本地 443 探测全部失败");
         }
-        const effectiveRanked = applyRerunCooldown(ranked, runState);
-        logTopRankings(effectiveRanked, null);
-        const picked = effectiveRanked.slice(0, cfg.ip_count);
+        logTopRankings(ranked, null);
+        const picked = ranked.slice(0, cfg.ip_count);
         desiredContents = picked.map((p) => p.target);
         detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
         log(`选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
