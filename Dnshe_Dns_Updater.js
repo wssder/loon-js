@@ -591,14 +591,19 @@ function resolveSourceUrl(url, localIsp) {
   return u;
 }
 
-async function fetchCandidateIps(cfg) {
-  const manual = parseManualIps(cfg.manual_ips);
+async function fetchCandidateIps(cfg, preDetectedIsp = undefined, includeManual = true) {
+  const manual = includeManual ? parseManualIps(cfg.manual_ips) : [];
   if (manual.length > 0) {
     log(`手动候选 IP: ${manual.length} 个`);
   }
 
   const urls = splitList(cfg.custom_api).filter(isHttpUrl);
-  const localIsp = urls.length > 0 ? await detectLocalIsp() : null;
+  const localIsp =
+    preDetectedIsp !== undefined
+      ? preDetectedIsp
+      : urls.length > 0
+      ? await detectLocalIsp()
+      : null;
 
   const sourceResults = await Promise.all(
     urls.map(async (rawUrl) => {
@@ -774,46 +779,81 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     let detailNote = "";
 
     if (cfg.mode === "AUTO") {
-      const [cnameList, ipBundle] = await Promise.all([
-        fetchCandidateCnames(cfg),
-        fetchCandidateIps(cfg),
-      ]);
-      const { manualIps, apiIps } = ipBundle;
-      const allIps = [...manualIps, ...apiIps];
-      const typeMap = new Map();
-      cnameList.forEach((c) => typeMap.set(c, "CNAME"));
-      allIps.forEach((ip) => typeMap.set(ip, "A"));
-      log(`AUTO 候选汇总: CNAME ${cnameList.length} 个 + 手动 IP ${manualIps.length} 个（均直进精细测速）+ 接口 IP ${apiIps.length} 个`);
-      if (cnameList.length === 0 && allIps.length === 0) {
-        throw new Error("AUTO 模式下未提供任何候选 CNAME 或 IP");
-      }
-      if (cfg.enable_probe) {
-        const screenedApiIps = apiIps.length > FINAL_CANDIDATES ? await preScreenBatch(apiIps) : apiIps;
-        const finalTargets = [...new Set([...cnameList, ...manualIps, ...screenedApiIps])];
-        log(`进入最终 6 轮测速: CNAME ${cnameList.length} 个 + 手动 IP ${manualIps.length} 个 + 筛后 IP ${screenedApiIps.length} 个 = 共 ${finalTargets.length} 个`);
-        const ranked = await probeBatch(finalTargets, false);
-        if (ranked.length === 0) {
-          throw new Error("全部候选 CNAME 和 IP 本地 443 探测均失败");
-        }
-        logTopRankings(ranked, typeMap);
-        const winner = ranked[0];
-        desiredType = typeMap.get(winner.target) || "CNAME";
-        if (desiredType === "CNAME") {
-          desiredContents = [winner.target];
-          detailNote = `均${winner.avg}ms/综${winner.score}`;
-          log(`AUTO 最优胜出: [CNAME] ${winner.target} (${detailNote})`);
+      const localIsp = await detectLocalIsp();
+      let handledByCtManual = false;
+
+      if (localIsp === "CT") {
+        const manualIps = parseManualIps(cfg.manual_ips);
+        if (manualIps.length > 0) {
+          log(`AUTO 检测到电信 (CT)，优先使用手动 IP（共 ${manualIps.length} 个）`);
+          if (cfg.enable_probe) {
+            const rankedManual = await probeBatch(manualIps, false);
+            if (rankedManual.length > 0) {
+              logTopRankings(rankedManual, null);
+              const picked = rankedManual.slice(0, cfg.ip_count);
+              desiredType = "A";
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              log(`AUTO 电信手动 IP 可用，直接采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+              handledByCtManual = true;
+            } else {
+              log(`AUTO 电信手动 IP 均不可达，自动回退到 CNAME 与接口 IP 混合测速...`);
+            }
+          } else {
+            desiredType = "A";
+            desiredContents = manualIps.slice(0, cfg.ip_count);
+            detailNote = "电信手动直写";
+            log(`AUTO 电信未测速直接采用手动 IP: [A] ${desiredContents.join(", ")}`);
+            handledByCtManual = true;
+          }
         } else {
-          const topIps = ranked.filter((r) => typeMap.get(r.target) === "A").slice(0, cfg.ip_count);
-          desiredContents = topIps.map((p) => p.target);
-          detailNote = topIps.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
-          log(`AUTO 最优胜出: [A] ${topIps.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+          log(`AUTO 检测到电信 (CT)，但未填写手动 IP，将使用 CNAME 与接口 IP 混合测速`);
         }
-      } else {
-        const first = (cnameList.length > 0 ? cnameList : allIps)[0];
-        desiredType = typeMap.get(first) || "CNAME";
-        desiredContents = [first];
-        detailNote = "未测速";
-        log(`AUTO 未测速直接选用: [${desiredType}] ${first}`);
+      } else if (localIsp === "CMCC" || localIsp === "CU") {
+        log(`AUTO 检测到${ispLabel(localIsp)}，按规则不使用手动 IP，仅对 CNAME 与接口 IP 混合测速`);
+      }
+
+      if (!handledByCtManual) {
+        const [cnameList, ipBundle] = await Promise.all([
+          fetchCandidateCnames(cfg),
+          fetchCandidateIps(cfg, localIsp, false),
+        ]);
+        const { apiIps } = ipBundle;
+        const typeMap = new Map();
+        cnameList.forEach((c) => typeMap.set(c, "CNAME"));
+        apiIps.forEach((ip) => typeMap.set(ip, "A"));
+        log(`AUTO 候选汇总: CNAME ${cnameList.length} 个（直进精细测速）+ 接口 IP ${apiIps.length} 个`);
+        if (cnameList.length === 0 && apiIps.length === 0) {
+          throw new Error("AUTO 模式下未提供任何候选 CNAME 或接口 IP");
+        }
+        if (cfg.enable_probe) {
+          const screenedApiIps = apiIps.length > FINAL_CANDIDATES ? await preScreenBatch(apiIps) : apiIps;
+          const finalTargets = [...new Set([...cnameList, ...screenedApiIps])];
+          log(`进入最终 6 轮测速: CNAME ${cnameList.length} 个 + 筛后 IP ${screenedApiIps.length} 个 = 共 ${finalTargets.length} 个`);
+          const ranked = await probeBatch(finalTargets, false);
+          if (ranked.length === 0) {
+            throw new Error("全部候选 CNAME 和接口 IP 本地 443 探测均失败");
+          }
+          logTopRankings(ranked, typeMap);
+          const winner = ranked[0];
+          desiredType = typeMap.get(winner.target) || "CNAME";
+          if (desiredType === "CNAME") {
+            desiredContents = [winner.target];
+            detailNote = `均${winner.avg}ms/综${winner.score}`;
+            log(`AUTO 最优胜出: [CNAME] ${winner.target} (${detailNote})`);
+          } else {
+            const topIps = ranked.filter((r) => typeMap.get(r.target) === "A").slice(0, cfg.ip_count);
+            desiredContents = topIps.map((p) => p.target);
+            detailNote = topIps.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+            log(`AUTO 最优胜出: [A] ${topIps.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+          }
+        } else {
+          const first = (cnameList.length > 0 ? cnameList : apiIps)[0];
+          desiredType = typeMap.get(first) || "CNAME";
+          desiredContents = [first];
+          detailNote = "未测速";
+          log(`AUTO 未测速直接选用: [${desiredType}] ${first}`);
+        }
       }
     } else if (desiredType === "CNAME") {
       const candidates = await fetchCandidateCnames(cfg);
