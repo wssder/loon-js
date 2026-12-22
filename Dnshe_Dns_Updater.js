@@ -17,6 +17,7 @@ const PRE_PROBE_MAX_POOL = 60;
 const FINAL_CANDIDATES = 15;
 const MAX_CNAME_FINAL = 20;
 const MAX_PER_SOURCE = 25;
+const MANUAL_CIDR_SAMPLE = 5;
 const PROBE_ROUNDS = 6;
 const PROBE_WARMUP_ROUNDS = 1;
 const MIN_VALID_SAMPLES = 4;
@@ -154,6 +155,66 @@ function extractIpv4List(text) {
     if (isValidIpv4(ip) && !seen.has(ip)) {
       seen.add(ip);
       out.push(ip);
+    }
+  }
+  return out;
+}
+
+function ipv4ToInt(ip) {
+  const parts = ip.split(".").map(Number);
+  return (((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0);
+}
+
+function intToIpv4(num) {
+  return [
+    (num >>> 24) & 255,
+    (num >>> 16) & 255,
+    (num >>> 8) & 255,
+    num & 255,
+  ].join(".");
+}
+
+function sampleCidrIps(baseIp, prefix, count = MANUAL_CIDR_SAMPLE) {
+  const p = Number(prefix);
+  if (!isValidIpv4(baseIp) || Number.isNaN(p) || p < 16 || p > 32) return [];
+  if (p === 32) return [baseIp];
+  const mask = (~((1 << (32 - p)) - 1)) >>> 0;
+  const network = (ipv4ToInt(baseIp) & mask) >>> 0;
+  const total = Math.pow(2, 32 - p);
+  const start = total > 2 ? network + 1 : network;
+  const usable = total > 2 ? total - 2 : total;
+  const targetCount = Math.min(count, usable);
+  const picked = new Set();
+  let guard = 0;
+  while (picked.size < targetCount && guard < targetCount * 20) {
+    guard++;
+    const offset = Math.floor(Math.random() * usable);
+    const candidate = intToIpv4((start + offset) >>> 0);
+    if (isValidIpv4(candidate)) picked.add(candidate);
+  }
+  return [...picked];
+}
+
+function parseManualIps(text) {
+  const tokens = splitList(text);
+  const seen = new Set();
+  const out = [];
+  const add = (ip) => {
+    if (isValidIpv4(ip) && !seen.has(ip)) {
+      seen.add(ip);
+      out.push(ip);
+    }
+  };
+  for (const token of tokens) {
+    const cidr = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(token);
+    if (cidr) {
+      const sampled = sampleCidrIps(cidr[1], cidr[2], MANUAL_CIDR_SAMPLE);
+      if (sampled.length > 0) {
+        log(`手动 IP 段 ${token} 随机抽样 ${sampled.length} 个: ${sampled.join(", ")}`);
+        sampled.forEach(add);
+      }
+    } else {
+      extractIpv4List(token).forEach(add);
     }
   }
   return out;
@@ -531,7 +592,7 @@ function resolveSourceUrl(url, localIsp) {
 }
 
 async function fetchCandidateIps(cfg) {
-  const manual = extractIpv4List(cfg.manual_ips);
+  const manual = parseManualIps(cfg.manual_ips);
   if (manual.length > 0) {
     log(`手动候选 IP: ${manual.length} 个`);
   }
@@ -586,15 +647,16 @@ async function fetchCandidateIps(cfg) {
   const untagged = interleaveLists(sourceResults.map((r) => r.uList));
   const other = interleaveLists(sourceResults.map((r) => r.oList));
 
-  const dedup = (arr) => [...new Set(arr)];
-  let combined = dedup([...manual, ...matched, ...untagged]);
-  if (combined.length === 0 && other.length > 0) {
+  const manualSet = new Set(manual);
+  const dedupApi = (arr) => [...new Set(arr)].filter((ip) => !manualSet.has(ip));
+  let apiCombined = dedupApi([...matched, ...untagged]);
+  if (apiCombined.length === 0 && other.length > 0) {
     log(`当前运营商无匹配 IP，回退使用其他运营商候选 (${other.length} 个)`);
-    combined = dedup(other);
+    apiCombined = dedupApi(other);
   }
-  const sliced = combined.slice(0, PRE_PROBE_MAX_POOL);
-  log(`候选 IP 汇总: ${sliced.length} 个`);
-  return sliced;
+  const apiIps = apiCombined.slice(0, PRE_PROBE_MAX_POOL);
+  log(`候选 IP 汇总: 手动 ${manual.length} 个（直进精细测速）+ 接口 ${apiIps.length} 个`);
+  return { manualIps: manual, apiIps };
 }
 
 async function resolveSubdomainId(cfg) {
@@ -707,26 +769,28 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     }
 
     const subdomainId = await resolveSubdomainId(cfg);
-    let desiredType = cfg.mode === "A" ? "A" : "CNAME";
+    let desiredType = (cfg.mode === "A" || cfg.mode === "MANUAL") ? "A" : "CNAME";
     let desiredContents = [];
     let detailNote = "";
 
     if (cfg.mode === "AUTO") {
-      const [cnameList, ipList] = await Promise.all([
+      const [cnameList, ipBundle] = await Promise.all([
         fetchCandidateCnames(cfg),
         fetchCandidateIps(cfg),
       ]);
+      const { manualIps, apiIps } = ipBundle;
+      const allIps = [...manualIps, ...apiIps];
       const typeMap = new Map();
       cnameList.forEach((c) => typeMap.set(c, "CNAME"));
-      ipList.forEach((ip) => typeMap.set(ip, "A"));
-      log(`AUTO 候选汇总: CNAME ${cnameList.length} 个（直进精细测速）+ IP ${ipList.length} 个`);
-      if (cnameList.length === 0 && ipList.length === 0) {
+      allIps.forEach((ip) => typeMap.set(ip, "A"));
+      log(`AUTO 候选汇总: CNAME ${cnameList.length} 个 + 手动 IP ${manualIps.length} 个（均直进精细测速）+ 接口 IP ${apiIps.length} 个`);
+      if (cnameList.length === 0 && allIps.length === 0) {
         throw new Error("AUTO 模式下未提供任何候选 CNAME 或 IP");
       }
       if (cfg.enable_probe) {
-        const screenedIps = ipList.length > FINAL_CANDIDATES ? await preScreenBatch(ipList) : ipList;
-        const finalTargets = [...new Set([...cnameList, ...screenedIps])];
-        log(`进入最终 6 轮测速: CNAME ${cnameList.length} 个 + 筛后 IP ${screenedIps.length} 个 = 共 ${finalTargets.length} 个`);
+        const screenedApiIps = apiIps.length > FINAL_CANDIDATES ? await preScreenBatch(apiIps) : apiIps;
+        const finalTargets = [...new Set([...cnameList, ...manualIps, ...screenedApiIps])];
+        log(`进入最终 6 轮测速: CNAME ${cnameList.length} 个 + 手动 IP ${manualIps.length} 个 + 筛后 IP ${screenedApiIps.length} 个 = 共 ${finalTargets.length} 个`);
         const ranked = await probeBatch(finalTargets, false);
         if (ranked.length === 0) {
           throw new Error("全部候选 CNAME 和 IP 本地 443 探测均失败");
@@ -745,7 +809,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
           log(`AUTO 最优胜出: [A] ${topIps.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
         }
       } else {
-        const first = (cnameList.length > 0 ? cnameList : ipList)[0];
+        const first = (cnameList.length > 0 ? cnameList : allIps)[0];
         desiredType = typeMap.get(first) || "CNAME";
         desiredContents = [first];
         detailNote = "未测速";
@@ -771,13 +835,38 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         detailNote = "直写";
         log(`直接选用 CNAME: ${candidates[0]}`);
       }
+    } else if (cfg.mode === "MANUAL") {
+      const manualIps = parseManualIps(cfg.manual_ips);
+      log(`MANUAL 仅手动 IP 模式，共 ${manualIps.length} 个候选: ${manualIps.join(", ") || "无"}`);
+      if (manualIps.length === 0) {
+        throw new Error("MANUAL 模式下请在手动候选 IP 中填写至少一个 IP 或 CIDR 网段");
+      }
+      if (manualIps.length > 1 && cfg.enable_probe) {
+        const ranked = await probeBatch(manualIps, false);
+        if (ranked.length === 0) {
+          throw new Error("手动候选 IP 本地 443 探测全部失败");
+        }
+        logTopRankings(ranked, null);
+        const picked = ranked.slice(0, cfg.ip_count);
+        desiredContents = picked.map((p) => p.target);
+        detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+        log(`MANUAL 选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+      } else {
+        desiredContents = manualIps.slice(0, cfg.ip_count);
+        detailNote = "手动直写";
+        log(`MANUAL 直接选用 IP: ${desiredContents.join(", ")}`);
+      }
     } else {
-      const candidates = await fetchCandidateIps(cfg);
-      if (candidates.length === 0) {
+      const { manualIps, apiIps } = await fetchCandidateIps(cfg);
+      const allIps = [...manualIps, ...apiIps];
+      if (allIps.length === 0) {
         throw new Error("A 模式下未获取到候选 IP，请检查 custom_api 或 manual_ips");
       }
       if (cfg.enable_probe) {
-        const ranked = await probeBatch(candidates, true);
+        const screenedApiIps = apiIps.length > FINAL_CANDIDATES ? await preScreenBatch(apiIps) : apiIps;
+        const finalTargets = [...new Set([...manualIps, ...screenedApiIps])];
+        log(`进入最终 6 轮测速: 手动 IP ${manualIps.length} 个 + 筛后 IP ${screenedApiIps.length} 个 = 共 ${finalTargets.length} 个`);
+        const ranked = await probeBatch(finalTargets, false);
         if (ranked.length === 0) {
           throw new Error("候选 IP 本地 443 探测全部失败");
         }
@@ -787,7 +876,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
         log(`选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
       } else {
-        desiredContents = candidates.slice(0, cfg.ip_count);
+        desiredContents = allIps.slice(0, cfg.ip_count);
         detailNote = "未测速";
         log(`未测速直接选用 IP: ${desiredContents.join(", ")}`);
       }
