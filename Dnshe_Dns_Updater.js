@@ -949,18 +949,14 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         log(`MANUAL 直接选用 IP: ${desiredContents.join(", ")}`);
       }
     } else {
-      const { manualIps, apiIps } = await fetchCandidateIps(cfg);
-      const allIps = [...manualIps, ...apiIps];
-      if (allIps.length === 0) {
-        throw new Error("A 模式下未获取到候选 IP，请检查 custom_api 或 manual_ips");
+      const { apiIps } = await fetchCandidateIps(cfg, undefined, false);
+      if (apiIps.length === 0) {
+        throw new Error("A 模式下未获取到接口候选 IP，请检查 custom_api");
       }
       if (cfg.enable_probe) {
-        const screenedApiIps = apiIps.length > FINAL_CANDIDATES ? await preScreenBatch(apiIps) : apiIps;
-        const finalTargets = [...new Set([...manualIps, ...screenedApiIps])];
-        log(`进入最终 6 轮测速: 手动 IP ${manualIps.length} 个 + 筛后 IP ${screenedApiIps.length} 个 = 共 ${finalTargets.length} 个`);
-        const ranked = await probeBatch(finalTargets, false);
+        const ranked = await probeBatch(apiIps, true);
         if (ranked.length === 0) {
-          throw new Error("候选 IP 本地 443 探测全部失败");
+          throw new Error("接口候选 IP 本地 443 探测全部失败");
         }
         logTopRankings(ranked, null);
         const picked = ranked.slice(0, cfg.ip_count);
@@ -968,7 +964,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
         log(`选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
       } else {
-        desiredContents = allIps.slice(0, cfg.ip_count);
+        desiredContents = apiIps.slice(0, cfg.ip_count);
         detailNote = "未测速";
         log(`未测速直接选用 IP: ${desiredContents.join(", ")}`);
       }
