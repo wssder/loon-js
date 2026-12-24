@@ -1,20 +1,24 @@
 #!name=DNSHE 优选 DNS 更新
-#!desc=配合 Cloudflare for SaaS，在 Loon 内自动或手动切换 DNSHE 的优选 CNAME 或反代 IP（A 记录），支持三网分策略、电信/移动独立手动 IP、多源并发拉取与两阶段测速，不动 TXT 验证记录。
+#!desc=配合 Cloudflare for SaaS，在 Loon 内自动或手动切换 DNSHE 的优选 CNAME 或反代 IP（A 记录），支持三网分策略（每网独立优先级1自测IP/网段 + 优先级2先域名后IP）及三网通用兜底，不动 TXT 验证记录。
 #!author=wssder
 #!homepage=https://github.com/wssder/loon-js
 #!icon=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Cloudflare.png
 [Argument]
 cron_exp = input, "0 30 4 * * *", tag=定时表达式, desc=默认每天 04:30 运行，也可在插件页手动触发
-mode = select, "AUTO", "CNAME", "A", "MANUAL", tag=解析模式, desc=AUTO 按运营商自动策略；CNAME 仅优选域名；A 仅优选接口 IP；MANUAL 仅用手动 IP/网段
-cname_target = input, "saas.sin.fan,cf.090227.xyz,cloudflare.182682.xyz,cmcc.877774.xyz,cf.877771.xyz,cf.0sm.com,bestcf.onecf.eu.org", tag=优选 CNAME 列表, desc=支持填域名或域名列表链接（如 bestcf 的 .txt），多个用英文逗号(,)分隔，开启测速时自动择优
-custom_api = input, "", tag=反代/优选 IP 接口, desc=AUTO/A 模式下自动拉取 IPv4 列表的 URL，支持多条链接用英文逗号(,)分隔（可留空），自动按本地运营商筛选
-ct_manual_ips = input, "172.64.53.0/24", tag=电信手动 IP/网段, desc=电信下优先使用的 IP 或 CIDR 网段，多个用英文逗号(,)分隔（不通时自动回退）
-cmcc_manual_ips = input, "104.16.4.14,23.227.38.65", tag=移动手动 IP/网段, desc=移动下优先使用的 IP 或 CIDR 网段，多个用英文逗号(,)分隔（不通时回退域名/接口）
+mode = select, "AUTO", "CNAME", "A", "MANUAL", tag=解析模式, desc=AUTO 按当前运营商依次执行 P1→P2(先域名后IP)→通用兜底；CNAME 仅测域名；A 仅测IP；MANUAL 仅用P1自测IP
+ct_p1_ips = input, "172.64.53.0/24", tag=电信 P1(自测 IP/网段), desc=电信优先级 1：填自己测速出的 IP 或 CIDR 网段，逗号分隔（不受短时避让影响）
+ct_p2_targets = input, "cf.xreak.top,coreweave.com,cf-cname.xingpingcn.top,china.mfa.gov.ua,hfqek.cf.3666888.xyz,172.64.52.31,162.159.60.59,172.64.156.112,108.162.198.179", tag=电信 P2(优选域名/IP), desc=电信优先级 2：vps789 筛选出的电信优选域名与 IP，优先测域名，域名全不通再测 IP
+cmcc_p1_ips = input, "104.16.4.14,23.227.38.65", tag=移动 P1(自测 IP/网段), desc=移动优先级 1：填自己测速出的 IP 或 CIDR 网段，逗号分隔（不受短时避让影响）
+cmcc_p2_targets = input, "cf.877771.xyz,cdn.nodeimage.com,www.ntu.edu.sg,cloudflare.net,104.18.32.213,172.64.153.226,104.18.241.176,108.162.198.179", tag=移动 P2(优选域名/IP), desc=移动优先级 2：vps789 筛选出的移动优选域名与 IP，优先测域名，域名全不通再测 IP
+cu_p1_ips = input, "", tag=联通 P1(自测 IP/网段), desc=联通优先级 1：填自己测速出的 IP 或 CIDR 网段，逗号分隔（留空直接进 P2）
+cu_p2_targets = input, "cf.877771.xyz,cf.xreak.top,www.vmware.com,cf-cname.xingpingcn.top,172.64.158.29,108.162.198.179,104.21.47.156", tag=联通 P2(优选域名/IP), desc=联通优先级 2：vps789 筛选出的联通优选域名与 IP，优先测域名，域名全不通再测 IP
+fallback_targets = input, "cf.877771.xyz,cf.xreak.top,cf-cname.xingpingcn.top,saas.sin.fan,108.162.198.179,104.18.32.213", tag=三网通用兜底(域名/IP), desc=仅当前运营商 P1 和 P2 全不可用（或未识别运营商）时生效，同样先测域名再测 IP
+custom_api = input, "", tag=额外优选 IP 接口(可选), desc=可选：外部 IPv4 列表 URL，逗号分隔，仅在通用兜底也失效或 A 模式下使用
 ip_count = select, "1", "2", "3", tag=写入 IP 数量, desc=仅在写入 A 记录时生效，建议选 1 避免轮询到慢节点
-enable_probe = switch, true, tag=开启本地 443 测速, desc=IP 先 1 轮初筛进前 15 个，与 CNAME 统一跑 6 轮精细测速（去首轮与极值）；关闭则直接取第一条
+enable_probe = switch, true, tag=开启本地 443 测速, desc=开启后跑 6 轮精细测速（去首轮与极值）；关闭则直接取当前优先级第一条
 api_key = input, "", tag=DNSHE API Key, desc=在 DNSHE 免费域名页底部「API 管理」创建（cfsd_ 开头）
 api_secret = input, "", tag=DNSHE API Secret, desc=创建 API Key 时生成的 Secret
 domain = input, "doctorqin.bbroot.com", tag=DNSHE 域名, desc=你在 DNSHE 领取的域名
 record_name = input, "emby", tag=主机记录前缀, desc=仅修改该前缀的 A/CNAME，不触碰 TXT 验证记录
 [Script]
-cron {cron_exp} script-path=https://raw.githubusercontent.com/wssder/loon-js/main/Dnshe_Dns_Updater.js, tag=DNSHE优选DNS更新, timeout=180, argument={mode,cname_target,custom_api,ct_manual_ips,cmcc_manual_ips,ip_count,enable_probe,api_key,api_secret,domain,record_name}
+cron {cron_exp} script-path=https://raw.githubusercontent.com/wssder/loon-js/main/Dnshe_Dns_Updater.js, tag=DNSHE优选DNS更新, timeout=180, argument={mode,ct_p1_ips,ct_p2_targets,cmcc_p1_ips,cmcc_p2_targets,cu_p1_ips,cu_p2_targets,fallback_targets,custom_api,ip_count,enable_probe,api_key,api_secret,domain,record_name}
