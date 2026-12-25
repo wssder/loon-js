@@ -35,13 +35,13 @@ const SHORT_RERUN_WINDOW_MS = 10 * 60 * 1000;
 const COOLDOWN_MS = 30 * 60 * 1000;
 
 const DEFAULT_CT_P2 =
-  "53.fs1.hubspotusercontent-na1.net,cfyx.aliyun.20237737.xyz,hfqek.cf.3666888.xyz,www.shopify.com,www.wto.org,162.159.60.59,104.18.39.78,104.18.32.213,172.64.153.226,104.18.40.77";
+  "cfyx.aliyun.20237737.xyz,cf-cname.xingpingcn.top,hfqek.cf.3666888.xyz,www.wto.org,104.18.39.78,104.18.32.213,172.64.153.226,104.18.40.77,172.64.52.31";
 const DEFAULT_CMCC_P2 =
-  "www.shopify.com,wppaunz.com,53.fs1.hubspotusercontent-na1.net,www.ntu.edu.sg,www.wto.org,104.18.32.213,162.159.60.59,172.64.153.226";
+  "www.shopify.com,wppaunz.com,youxuan.cf.090227.xyz,104.18.32.213,172.64.52.31,172.64.153.226";
 const DEFAULT_CU_P2 =
-  "cfyx.aliyun.20237737.xyz,cf.777791.xyz,cmcc.vvvv.ee,chinwa.cf.090227.xyz,www.acces-maroc.ma,cf.vvhan.com,104.18.39.78,104.18.40.77";
+  "cfyx.aliyun.20237737.xyz,cf.777791.xyz,youxuan.cf.090227.xyz,104.18.40.77,104.18.39.78,172.64.145.144";
 const DEFAULT_FALLBACK =
-  "cfyx.aliyun.20237737.xyz,53.fs1.hubspotusercontent-na1.net,www.shopify.com,cf.777791.xyz,104.18.32.213,162.159.60.59";
+  "cfyx.aliyun.20237737.xyz,youxuan.cf.090227.xyz,104.18.39.78,104.18.32.213,172.64.153.226";
 
 function log(msg) {
   console.log(`[DNSHE] ${msg}`);
