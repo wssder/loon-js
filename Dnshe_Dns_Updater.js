@@ -35,13 +35,13 @@ const SHORT_RERUN_WINDOW_MS = 10 * 60 * 1000;
 const COOLDOWN_MS = 30 * 60 * 1000;
 
 const DEFAULT_CT_P2 =
-  "cf.xreak.top,coreweave.com,cf-cname.xingpingcn.top,china.mfa.gov.ua,hfqek.cf.3666888.xyz,172.64.52.31,162.159.60.59,172.64.156.112,108.162.198.179";
+  "53.fs1.hubspotusercontent-na1.net,cfyx.aliyun.20237737.xyz,hfqek.cf.3666888.xyz,www.shopify.com,www.wto.org,162.159.60.59,104.18.39.78,104.18.32.213,172.64.153.226,104.18.40.77";
 const DEFAULT_CMCC_P2 =
-  "cf.877771.xyz,cdn.nodeimage.com,www.ntu.edu.sg,cloudflare.net,104.18.32.213,172.64.153.226,104.18.241.176,108.162.198.179";
+  "www.shopify.com,wppaunz.com,53.fs1.hubspotusercontent-na1.net,www.ntu.edu.sg,www.wto.org,104.18.32.213,162.159.60.59,172.64.153.226";
 const DEFAULT_CU_P2 =
-  "cf.877771.xyz,cf.xreak.top,www.vmware.com,cf-cname.xingpingcn.top,172.64.158.29,108.162.198.179,104.21.47.156";
+  "cfyx.aliyun.20237737.xyz,cf.777791.xyz,cmcc.vvvv.ee,chinwa.cf.090227.xyz,www.acces-maroc.ma,cf.vvhan.com,104.18.39.78,104.18.40.77";
 const DEFAULT_FALLBACK =
-  "cf.877771.xyz,cf.xreak.top,cf-cname.xingpingcn.top,saas.sin.fan,108.162.198.179,104.18.32.213";
+  "cfyx.aliyun.20237737.xyz,53.fs1.hubspotusercontent-na1.net,www.shopify.com,cf.777791.xyz,104.18.32.213,162.159.60.59";
 
 function log(msg) {
   console.log(`[DNSHE] ${msg}`);
@@ -1122,33 +1122,81 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
       }
     } else {
       const localIsp = await detectLocalIsp();
-      let ipCandidates = await fetchCandidateIps(cfg, localIsp);
-      if (ipCandidates.length === 0) {
-        const carrier = getCarrierConfig(cfg, localIsp);
-        const rawIpSources = carrier
-          ? `${carrier.p2Raw},${cfg.fallback_targets}`
-          : cfg.fallback_targets;
-        const parsed = await parseMixedTargets(rawIpSources);
-        ipCandidates = parsed.ips;
-      }
-      const apiIps = filterOutCooldown(ipCandidates, runState, "A 优选 IP");
-      if (apiIps.length === 0) {
-        throw new Error("A 模式下未获取到候选 IP，请检查 custom_api 或 P2/兜底 IP 配置");
-      }
-      if (cfg.enable_probe) {
-        const ranked = await probeBatch(apiIps, true);
-        if (ranked.length === 0) {
-          throw new Error("候选 IP 本地 443 探测全部失败");
+      const carrier = getCarrierConfig(cfg, localIsp);
+      let aHandled = false;
+
+      if (carrier) {
+        const p2Parsed = await parseMixedTargets(carrier.p2Raw);
+        const p2Ips = filterOutCooldown(p2Parsed.ips, runState, `A ${carrier.label} P2 IP`);
+        if (p2Ips.length > 0) {
+          log(`A 模式优先测速 ${carrier.label} P2 IP（共 ${p2Ips.length} 个）`);
+          if (cfg.enable_probe) {
+            const rankedP2 = await probeBatch(p2Ips, true);
+            if (rankedP2.length > 0) {
+              logTopRankings(rankedP2, null);
+              const picked = rankedP2.slice(0, cfg.ip_count);
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              log(`A 模式 ${carrier.label} P2 IP 可用，采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+              aHandled = true;
+            } else {
+              log(`A 模式 ${carrier.label} P2 IP 均不可达，继续尝试通用兜底 IP / 外部接口...`);
+            }
+          } else {
+            desiredContents = p2Ips.slice(0, cfg.ip_count);
+            detailNote = `${carrier.label}P2直写`;
+            log(`A 模式未测速采用 ${carrier.label} P2 IP: [A] ${desiredContents.join(", ")}`);
+            aHandled = true;
+          }
         }
-        logTopRankings(ranked, null);
-        const picked = ranked.slice(0, cfg.ip_count);
-        desiredContents = picked.map((p) => p.target);
-        detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
-        log(`选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
-      } else {
-        desiredContents = apiIps.slice(0, cfg.ip_count);
-        detailNote = "未测速";
-        log(`未测速直接选用 IP: ${desiredContents.join(", ")}`);
+      }
+
+      if (!aHandled) {
+        const fbParsed = await parseMixedTargets(cfg.fallback_targets);
+        const fbIps = filterOutCooldown(fbParsed.ips, runState, "A 通用兜底 IP");
+        if (fbIps.length > 0) {
+          log(`A 模式测速三网通用兜底 IP（共 ${fbIps.length} 个）`);
+          if (cfg.enable_probe) {
+            const rankedFb = await probeBatch(fbIps, true);
+            if (rankedFb.length > 0) {
+              logTopRankings(rankedFb, null);
+              const picked = rankedFb.slice(0, cfg.ip_count);
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              log(`A 模式通用兜底 IP 可用，采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+              aHandled = true;
+            } else {
+              log(`A 模式通用兜底 IP 均不可达，回退到外部接口 IP...`);
+            }
+          } else {
+            desiredContents = fbIps.slice(0, cfg.ip_count);
+            detailNote = "通用兜底IP直写";
+            log(`A 模式未测速采用通用兜底 IP: [A] ${desiredContents.join(", ")}`);
+            aHandled = true;
+          }
+        }
+      }
+
+      if (!aHandled) {
+        const apiIps = filterOutCooldown(await fetchCandidateIps(cfg, localIsp), runState, "A 外部接口 IP");
+        if (apiIps.length === 0) {
+          throw new Error("A 模式下 P2/通用兜底 IP 均不可用，且未获取到外部接口 IP");
+        }
+        if (cfg.enable_probe) {
+          const ranked = await probeBatch(apiIps, true);
+          if (ranked.length === 0) {
+            throw new Error("A 模式下全部候选 IP（含外部接口）探测均失败");
+          }
+          logTopRankings(ranked, null);
+          const picked = ranked.slice(0, cfg.ip_count);
+          desiredContents = picked.map((p) => p.target);
+          detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+          log(`A 模式外部接口回退选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+        } else {
+          desiredContents = apiIps.slice(0, cfg.ip_count);
+          detailNote = "接口IP直写";
+          log(`A 模式未测速选用外部接口 IP: ${desiredContents.join(", ")}`);
+        }
       }
     }
 
