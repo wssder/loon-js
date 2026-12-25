@@ -7,13 +7,13 @@
 enable_cron = switch, false, tag=启用定时运行, desc=默认关闭，不按定时自动执行；关闭时仍可在插件脚本列表手动点击运行
 cron_exp = input, "0 30 4 * * *", tag=定时表达式, desc=开启定时运行后生效，默认每天 04:30 运行
 mode = select, "AUTO", "CNAME", "A", "MANUAL", tag=解析模式, desc=AUTO 按当前运营商依次执行 P1→P2(先域名后IP)→通用兜底；CNAME 仅测域名；A 仅测IP；MANUAL 仅用P1自测IP
-ct_p1_ips = input, "172.64.53.0/24", tag=电信 P1(自测 IP/网段), desc=电信优先级 1：填自己测速出的 IP 或 CIDR 网段，逗号分隔（不受短时避让影响）
-ct_p2_targets = input, "cf.xreak.top,coreweave.com,cf-cname.xingpingcn.top,china.mfa.gov.ua,hfqek.cf.3666888.xyz,172.64.52.31,162.159.60.59,172.64.156.112,108.162.198.179", tag=电信 P2(优选域名/IP), desc=电信优先级 2：vps789 筛选出的电信优选域名与 IP，优先测域名，域名全不通再测 IP
+ct_p1_ips = input, "172.64.53.0/24,108.162.198.0/24", tag=电信 P1(自测 IP/网段), desc=电信优先级 1：填自己测速出的 IP 或 CIDR 网段，逗号分隔（不受短时避让影响）
+ct_p2_targets = input, "53.fs1.hubspotusercontent-na1.net,cfyx.aliyun.20237737.xyz,hfqek.cf.3666888.xyz,www.shopify.com,www.wto.org,162.159.60.59,104.18.39.78,104.18.32.213,172.64.153.226,104.18.40.77", tag=电信 P2(优选域名/IP), desc=电信优先级 2：vps789 筛选出的电信优选域名与 IP，优先测域名，域名全不通再测 IP
 cmcc_p1_ips = input, "104.16.4.14,23.227.38.65", tag=移动 P1(自测 IP/网段), desc=移动优先级 1：填自己测速出的 IP 或 CIDR 网段，逗号分隔（不受短时避让影响）
-cmcc_p2_targets = input, "cf.877771.xyz,cdn.nodeimage.com,www.ntu.edu.sg,cloudflare.net,104.18.32.213,172.64.153.226,104.18.241.176,108.162.198.179", tag=移动 P2(优选域名/IP), desc=移动优先级 2：vps789 筛选出的移动优选域名与 IP，优先测域名，域名全不通再测 IP
+cmcc_p2_targets = input, "www.shopify.com,wppaunz.com,53.fs1.hubspotusercontent-na1.net,www.ntu.edu.sg,www.wto.org,104.18.32.213,162.159.60.59,172.64.153.226", tag=移动 P2(优选域名/IP), desc=移动优先级 2：vps789 筛选出的移动优选域名与 IP，优先测域名，域名全不通再测 IP
 cu_p1_ips = input, "", tag=联通 P1(自测 IP/网段), desc=联通优先级 1：填自己测速出的 IP 或 CIDR 网段，逗号分隔（留空直接进 P2）
-cu_p2_targets = input, "cf.877771.xyz,cf.xreak.top,www.vmware.com,cf-cname.xingpingcn.top,172.64.158.29,108.162.198.179,104.21.47.156", tag=联通 P2(优选域名/IP), desc=联通优先级 2：vps789 筛选出的联通优选域名与 IP，优先测域名，域名全不通再测 IP
-fallback_targets = input, "cf.877771.xyz,cf.xreak.top,cf-cname.xingpingcn.top,saas.sin.fan,108.162.198.179,104.18.32.213", tag=三网通用兜底(域名/IP), desc=仅当前运营商 P1 和 P2 全不可用（或未识别运营商）时生效，同样先测域名再测 IP
+cu_p2_targets = input, "cfyx.aliyun.20237737.xyz,cf.777791.xyz,cmcc.vvvv.ee,chinwa.cf.090227.xyz,www.acces-maroc.ma,cf.vvhan.com,104.18.39.78,104.18.40.77", tag=联通 P2(优选域名/IP), desc=联通优先级 2：vps789 筛选出的联通优选域名与 IP，优先测域名，域名全不通再测 IP
+fallback_targets = input, "cfyx.aliyun.20237737.xyz,53.fs1.hubspotusercontent-na1.net,www.shopify.com,cf.777791.xyz,104.18.32.213,162.159.60.59", tag=三网通用兜底(域名/IP), desc=仅当前运营商 P1 和 P2 全不可用（或未识别运营商）时生效，同样先测域名再测 IP
 custom_api = input, "", tag=额外优选 IP 接口(可选), desc=可选：外部 IPv4 列表 URL，逗号分隔，仅在通用兜底也失效或 A 模式下使用
 ip_count = select, "1", "2", "3", tag=写入 IP 数量, desc=仅在写入 A 记录时生效，建议选 1 避免轮询到慢节点
 enable_probe = switch, true, tag=开启本地 443 测速, desc=开启后跑 6 轮精细测速（去首轮与极值）；关闭则直接取当前优先级第一条
