@@ -19,7 +19,7 @@ ip_count = select, "1", "2", "3", tag=写入 IP 数量, desc=仅在写入 A 记�
 enable_probe = switch, true, tag=开启本地 443 测速, desc=开启后跑 6 轮精细测速（去首轮与极值）；关闭则直接取当前优先级第一条
 api_key = input, "", tag=DNSHE API Key, desc=在 DNSHE 免费域名页底部「API 管理」创建（cfsd_ 开头）
 api_secret = input, "", tag=DNSHE API Secret, desc=创建 API Key 时生成的 Secret
-domain = input, "doctorqin.bbroot.com", tag=DNSHE 域名, desc=你在 DNSHE 领取的域名
-record_name = input, "emby", tag=主机记录前缀, desc=仅修改该前缀的 A/CNAME，不触碰 TXT 验证记录
+domain = input, "", tag=DNSHE 域名, desc=你在 DNSHE 领取的域名
+record_name = input, "", tag=主机记录前缀, desc=仅修改该前缀的 A/CNAME，不触碰 TXT 验证记录
 [Script]
 cron {cron_exp} script-path=https://raw.githubusercontent.com/wssder/loon-js/main/Dnshe_Dns_Updater.js, tag=DNSHE优选DNS更新, timeout=180, enabled={enable_cron}, argument={mode,ct_p1_ips,ct_p2_targets,cmcc_p1_ips,cmcc_p2_targets,cu_p1_ips,cu_p2_targets,fallback_targets,custom_api,ip_count,enable_probe,api_key,api_secret,domain,record_name}
