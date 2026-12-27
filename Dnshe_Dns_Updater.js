@@ -275,7 +275,18 @@ function getCarrierConfig(cfg, isp) {
   return null;
 }
 
-async function detectLocalIsp() {
+function getLocalWifiSsid() {
+  try {
+    if (typeof $network !== "undefined" && $network && $network.wifi && $network.wifi.ssid) {
+      return String($network.wifi.ssid).trim();
+    }
+  } catch (_) {}
+  return "";
+}
+
+async function detectLocalNetwork() {
+  const ssid = getLocalWifiSsid();
+  const netType = ssid ? `wifi:${ssid}` : "cell";
   const probes = [
     { url: "https://myip.ipip.net", name: "ipip.net" },
     { url: "http://ip-api.com/json/?lang=zh-CN", name: "ip-api" },
@@ -289,15 +300,22 @@ async function detectLocalIsp() {
       });
       const isp = classifyIsp(body);
       if (isp) {
-        log(`本地直连运营商识别成功 (${p.name}): ${ispLabel(isp)}`);
-        return isp;
+        const netSig = `${isp}|${netType}`;
+        log(`本地直连运营商识别成功 (${p.name}): ${ispLabel(isp)}${ssid ? ` | Wi-Fi ${ssid}` : " | 蜂窝网络"}`);
+        return { isp, ssid, networkSig: netSig };
       }
     } catch (e) {
       log(`运营商识别请求失败 (${p.name}): ${e}`);
     }
   }
+  const fallbackSig = ssid ? `UNKNOWN|${netType}` : "";
   log(`未能识别本地运营商，将直接使用三网通用兜底`);
-  return null;
+  return { isp: null, ssid, networkSig: fallbackSig };
+}
+
+async function detectLocalIsp() {
+  const net = await detectLocalNetwork();
+  return net.isp;
 }
 
 function extractIpv4Entries(text) {
@@ -734,32 +752,47 @@ function getStateKey(fqdn) {
   return `dnshe_optimal_state_${fqdn}`;
 }
 
-function loadRunState(fqdn) {
+function loadRunState(fqdn, currentNetSig = "") {
   const now = Date.now();
-  const empty = { lastRunAt: 0, lastWinner: "", cooldowns: {}, isShortRerun: false };
+  const empty = { lastRunAt: 0, lastWinner: "", lastNetworkSig: "", lastSuccess: true, cooldowns: {}, isShortRerun: false };
   if (typeof $persistentStore === "undefined" || !$persistentStore.read) return empty;
   try {
     const raw = $persistentStore.read(getStateKey(fqdn));
     if (!raw) return empty;
     const parsed = JSON.parse(raw);
+    const lastRunAt = Number(parsed.lastRunAt || 0);
+    const lastWinner = String(parsed.lastWinner || "");
+    const lastNetworkSig = String(parsed.lastNetworkSig || "");
+    const lastSuccess = parsed.lastSuccess !== false;
+
+    if (!lastSuccess) {
+      log(`上次运行失败，本次不触发短时避让，保留全部候选测速`);
+      return { lastRunAt, lastWinner: "", lastNetworkSig, lastSuccess: false, cooldowns: {}, isShortRerun: false };
+    }
+
+    if (currentNetSig && lastNetworkSig && currentNetSig !== lastNetworkSig) {
+      log(`检测到网络已更换 (${lastNetworkSig} -> ${currentNetSig})，本次不触发短时避让，保留全部候选测速`);
+      return { lastRunAt, lastWinner: "", lastNetworkSig: currentNetSig, lastSuccess: true, cooldowns: {}, isShortRerun: false };
+    }
+
     const activeCooldowns = {};
     const src = parsed && parsed.cooldowns && typeof parsed.cooldowns === "object" ? parsed.cooldowns : {};
     for (const k of Object.keys(src)) {
       if (Number(src[k]) > now) activeCooldowns[k] = Number(src[k]);
     }
-    const lastRunAt = Number(parsed.lastRunAt || 0);
     const isShortRerun = lastRunAt > 0 && now - lastRunAt <= SHORT_RERUN_WINDOW_MS;
-    const lastWinner = String(parsed.lastWinner || "");
     if (!isShortRerun) {
-      return { lastRunAt, lastWinner, cooldowns: {}, isShortRerun: false };
+      return { lastRunAt, lastWinner, lastNetworkSig: currentNetSig || lastNetworkSig, lastSuccess: true, cooldowns: {}, isShortRerun: false };
     }
     if (lastWinner && !(activeCooldowns[lastWinner] > now)) {
       activeCooldowns[lastWinner] = now + COOLDOWN_MS;
-      log(`短时重复运行，直接避让上一轮节点 ${lastWinner}（30 分钟内不再测速）`);
+      log(`同网络短时重复运行，直接避让上一轮节点 ${lastWinner}（30 分钟内不再测速）`);
     }
     return {
       lastRunAt,
       lastWinner,
+      lastNetworkSig: currentNetSig || lastNetworkSig,
+      lastSuccess: true,
       cooldowns: activeCooldowns,
       isShortRerun: true,
     };
@@ -783,13 +816,15 @@ function filterOutCooldown(targets, runState, label) {
   return targets;
 }
 
-function saveRunState(fqdn, runState, winnerTarget) {
+function saveRunState(fqdn, runState, winnerTarget, networkSig = "", success = true) {
   if (typeof $persistentStore === "undefined" || !$persistentStore.write) return;
   try {
     const data = {
       lastRunAt: Date.now(),
-      lastWinner: String(winnerTarget || ""),
-      cooldowns: (runState && runState.cooldowns) || {},
+      lastWinner: success ? String(winnerTarget || "") : "",
+      lastNetworkSig: String(networkSig || (runState && runState.lastNetworkSig) || ""),
+      lastSuccess: Boolean(success),
+      cooldowns: success ? ((runState && runState.cooldowns) || {}) : {},
     };
     $persistentStore.write(JSON.stringify(data), getStateKey(fqdn));
   } catch (_) {
@@ -950,12 +985,15 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
   const cfg = getArgs();
   const fqdn = `${cfg.record_name}.${cfg.domain}`;
   log(`任务启动 | 目标: ${fqdn} | 模式: ${cfg.mode} | 测速: ${cfg.enable_probe}`);
+  let localNet = { isp: null, ssid: "", networkSig: "" };
   try {
     if (!cfg.api_key || !cfg.api_secret) {
       throw new Error("请在插件参数中填写 DNSHE 的 api_key 和 api_secret");
     }
 
-    const runState = loadRunState(fqdn);
+    localNet = await detectLocalNetwork();
+    const localIsp = localNet.isp;
+    const runState = loadRunState(fqdn, localNet.networkSig);
     const subdomainId = await resolveSubdomainId(cfg);
     let desiredType = (cfg.mode === "A" || cfg.mode === "MANUAL") ? "A" : "CNAME";
     let desiredContents = [];
@@ -963,7 +1001,6 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     let usedManual = false;
 
     if (cfg.mode === "AUTO") {
-      const localIsp = await detectLocalIsp();
       const carrier = getCarrierConfig(cfg, localIsp);
       let autoHandled = false;
 
@@ -1058,7 +1095,6 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         }
       }
     } else if (desiredType === "CNAME") {
-      const localIsp = await detectLocalIsp();
       const carrier = getCarrierConfig(cfg, localIsp);
       const rawDomainSources = carrier
         ? `${carrier.p2Raw},${cfg.fallback_targets}`
@@ -1084,7 +1120,6 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         log(`直接选用 CNAME: ${candidates[0]}`);
       }
     } else if (cfg.mode === "MANUAL") {
-      const localIsp = await detectLocalIsp();
       const ctIps = parseManualIps(cfg.ct_p1_ips);
       const cmccIps = parseManualIps(cfg.cmcc_p1_ips);
       const cuIps = parseManualIps(cfg.cu_p1_ips);
@@ -1121,7 +1156,6 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         log(`MANUAL 直接选用 IP: ${desiredContents.join(", ")}`);
       }
     } else {
-      const localIsp = await detectLocalIsp();
       const carrier = getCarrierConfig(cfg, localIsp);
       let aHandled = false;
 
@@ -1201,14 +1235,19 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     }
 
     const res = await syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents);
-    if (desiredContents.length > 0 && !usedManual) {
-      saveRunState(fqdn, runState, desiredContents[0]);
+    if (desiredContents.length > 0) {
+      if (usedManual) {
+        saveRunState(fqdn, { cooldowns: {} }, "", localNet.networkSig, true);
+      } else {
+        saveRunState(fqdn, runState, desiredContents[0], localNet.networkSig, true);
+      }
     }
     const actionText = res.changed ? "已更新" : "无需变更";
     const msg = `${fqdn} [${desiredType}] -> ${res.summary} (${detailNote})`;
     log(`${actionText}: ${msg}`);
     $notification.post("DNSHE 优选 DNS", actionText, msg);
   } catch (err) {
+    saveRunState(fqdn, null, "", localNet.networkSig, false);
     const errMsg = err && err.message ? err.message : String(err);
     log(`更新失败: ${errMsg}`);
     $notification.post("DNSHE 优选 DNS 失败", fqdn, errMsg);
