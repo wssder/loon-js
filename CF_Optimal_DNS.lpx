@@ -1,6 +1,7 @@
 #!name = CF 优选 DNS 更新
 #!desc = 自动识别本机运营商、支持任意优选 IP 源提取与测速，并更新 Cloudflare DNS A 记录
 #!author = wssder
+#!icon = https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Speedtest.png
 [Argument]
 isp_type = select, "V2Too(自动三网)", "vvHan(分三网·30分)", "MJZ(联通·45分)", "UOUIN(三网测速·30分)", "CFYes(分三网·30分)", "WeTest(分三网·30分)", "Mia(30分)", "LuoLi(1小时)", "ZhiXuan(纯IP·1小时)", "天诚1(多地区·早中晚)", "Custom(自定义)", tag = [优选源]线路 API, desc = 选择内置优选源或 Custom(自定义)，均自动识别当前运营商。
 ip_count = select, "3", "1", "2", "5", tag = [DNS]优选数量, desc = 选取综合最优的前 N 个 IP。

@@ -1,6 +1,7 @@
 #!name=Reloc Anti-Snapback
 #!desc=Block Apple Wi-Fi/Cell location verification domains (gs-loc) to stabilize long-distance virtual GPS without breaking Apple Maps.
 #!author=wssder
+#!icon=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/World_Map.png
 
 [Rule]
 DOMAIN,gs-loc.apple.com,REJECT
