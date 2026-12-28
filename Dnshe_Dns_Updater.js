@@ -801,7 +801,7 @@ function loadRunState(fqdn, currentNetSig = "") {
   }
 }
 
-function filterOutCooldown(targets, runState, label) {
+function filterOutCooldown(targets, runState, label, allowEmpty = true) {
   if (!runState || !runState.isShortRerun || targets.length === 0) return targets;
   const now = Date.now();
   const filtered = targets.filter((t) => !(runState.cooldowns[t] > now));
@@ -810,6 +810,10 @@ function filterOutCooldown(targets, runState, label) {
     if (filtered.length > 0) {
       log(`测速前避让(${label}): 已跳过 ${skippedCount} 个近期节点，剩余 ${filtered.length} 个`);
       return filtered;
+    }
+    if (allowEmpty) {
+      log(`测速前避让(${label}): 候选全部在避让期内，顺延至下一优先级`);
+      return [];
     }
     log(`测速前避让(${label}): 候选全部在避让期内，保留原列表兜底`);
   }
@@ -832,14 +836,14 @@ function saveRunState(fqdn, runState, winnerTarget, networkSig = "", success = t
   }
 }
 
-async function trySelectDomainsThenIps(rawText, cfg, runState, stageLabel) {
+async function trySelectDomainsThenIps(rawText, cfg, runState, stageLabel, allowEmptyCooldown = true) {
   const { domains, ips } = await parseMixedTargets(rawText);
   if (domains.length === 0 && ips.length === 0) {
     log(`${stageLabel}: 未配置候选域名或 IP，跳过`);
     return null;
   }
 
-  const domainCandidates = filterOutCooldown(domains, runState, `${stageLabel} 域名`);
+  const domainCandidates = filterOutCooldown(domains, runState, `${stageLabel} 域名`, allowEmptyCooldown);
   if (domainCandidates.length > 0) {
     log(`${stageLabel} 优先测速域名（共 ${domainCandidates.length} 个）`);
     if (cfg.enable_probe) {
@@ -858,7 +862,7 @@ async function trySelectDomainsThenIps(rawText, cfg, runState, stageLabel) {
     }
   }
 
-  const ipCandidates = filterOutCooldown(ips, runState, `${stageLabel} IP`);
+  const ipCandidates = filterOutCooldown(ips, runState, `${stageLabel} IP`, allowEmptyCooldown);
   if (ipCandidates.length > 0) {
     log(`${stageLabel} 测速 IP（共 ${ipCandidates.length} 个）`);
     if (cfg.enable_probe) {
@@ -1035,13 +1039,14 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
           log(`AUTO ${carrier.label} 未填写优先级 1 自测 IP，直接进入优先级 2`);
         }
 
-        // 优先级 2：当前运营商优选池（先测域名，域名全不通再测 IP）
+        // 优先级 2：当前运营商优选池（先测域名，域名全不通/全避让再测 IP）
         if (!autoHandled) {
           const p2Res = await trySelectDomainsThenIps(
             carrier.p2Raw,
             cfg,
             runState,
-            `AUTO ${carrier.label} 优先级 2`
+            `AUTO ${carrier.label} 优先级 2`,
+            true
           );
           if (p2Res) {
             desiredType = p2Res.desiredType;
@@ -1049,18 +1054,19 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
             detailNote = p2Res.detailNote;
             autoHandled = true;
           } else {
-            log(`AUTO ${carrier.label} 优先级 2 全部不可用，回退到三网通用兜底...`);
+            log(`AUTO ${carrier.label} 优先级 2 全部不可用或已在避让期，回退到三网通用兜底...`);
           }
         }
       }
 
-      // 三网通用兜底：仅在当前运营商 P1+P2 全失效，或未能识别运营商时生效
+      // 三网通用兜底：仅在当前运营商 P1+P2 全失效或全避让（或未识别运营商）时生效
       if (!autoHandled) {
         const fbRes = await trySelectDomainsThenIps(
           cfg.fallback_targets,
           cfg,
           runState,
-          "AUTO 三网通用兜底"
+          "AUTO 三网通用兜底",
+          true
         );
         if (fbRes) {
           desiredType = fbRes.desiredType;
@@ -1070,54 +1076,105 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         }
       }
 
-      // 最终接口兜底（仅当填写了 custom_api 且以上全部不可用时）
-      if (!autoHandled) {
-        const apiIps = filterOutCooldown(await fetchCandidateIps(cfg, localIsp), runState, "接口 IP 兜底");
-        if (apiIps.length === 0) {
-          throw new Error("AUTO 模式下当前运营商 P1/P2 与三网通用兜底均不可达");
-        }
-        if (cfg.enable_probe) {
-          const rankedApi = await probeBatch(apiIps, true);
-          if (rankedApi.length === 0) {
-            throw new Error("AUTO 模式下全部候选（含接口兜底）探测均失败");
+      // 额外优选 IP 接口（仅联通 CU 专属）
+      if (!autoHandled && localIsp === "CU") {
+        const apiIps = filterOutCooldown(await fetchCandidateIps(cfg, localIsp), runState, "联通额外接口 IP");
+        if (apiIps.length > 0) {
+          if (cfg.enable_probe) {
+            const rankedApi = await probeBatch(apiIps, true);
+            if (rankedApi.length > 0) {
+              logTopRankings(rankedApi, null);
+              const picked = rankedApi.slice(0, cfg.ip_count);
+              desiredType = "A";
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              log(`AUTO 联通额外接口胜出: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+              autoHandled = true;
+            }
+          } else {
+            desiredType = "A";
+            desiredContents = apiIps.slice(0, cfg.ip_count);
+            detailNote = "联通接口直写";
+            log(`AUTO 未测速采用联通额外接口: [A] ${desiredContents.join(", ")}`);
+            autoHandled = true;
           }
-          logTopRankings(rankedApi, null);
-          const picked = rankedApi.slice(0, cfg.ip_count);
-          desiredType = "A";
-          desiredContents = picked.map((p) => p.target);
-          detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
-          log(`AUTO 最终接口兜底胜出: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
-        } else {
-          desiredType = "A";
-          desiredContents = apiIps.slice(0, cfg.ip_count);
-          detailNote = "接口兜底直写";
-          log(`AUTO 未测速采用接口兜底: [A] ${desiredContents.join(", ")}`);
         }
+      } else if (!autoHandled && cfg.custom_api) {
+        log(`AUTO 当前为 ${ispLabel(localIsp)}，额外优选 IP 接口仅限联通 (CU) 使用，跳过`);
+      }
+
+      // 全部层级均被避让时的最终兜底（保留原列表重测，避免无节点可用）
+      if (!autoHandled && runState.isShortRerun) {
+        const noCooldown = { ...runState, isShortRerun: false };
+        const rawAll = carrier ? `${carrier.p2Raw},${cfg.fallback_targets}` : cfg.fallback_targets;
+        log(`AUTO 全部候选均在避让期内，取消避让限制重测兜底...`);
+        const retryRes = await trySelectDomainsThenIps(rawAll, cfg, noCooldown, "AUTO 取消避让兜底", false);
+        if (retryRes) {
+          desiredType = retryRes.desiredType;
+          desiredContents = retryRes.desiredContents;
+          detailNote = retryRes.detailNote;
+          autoHandled = true;
+        }
+      }
+
+      if (!autoHandled) {
+        throw new Error("AUTO 模式下当前运营商 P1/P2 与三网通用兜底均不可达");
       }
     } else if (desiredType === "CNAME") {
       const carrier = getCarrierConfig(cfg, localIsp);
-      const rawDomainSources = carrier
-        ? `${carrier.p2Raw},${cfg.fallback_targets}`
-        : cfg.fallback_targets;
-      const { domains } = await parseMixedTargets(rawDomainSources);
-      const candidates = filterOutCooldown(domains, runState, "CNAME");
-      log(`候选 CNAME (${candidates.length} 个): ${candidates.join(", ")}`);
-      if (candidates.length === 0) {
-        throw new Error("CNAME 模式下未找到任何优选域名，请检查 P2 或通用兜底配置");
-      }
-      if (candidates.length > 1 && cfg.enable_probe) {
-        const ranked = await probeBatch(candidates, false);
-        if (ranked.length === 0) {
-          throw new Error(`候选 CNAME 均不可达: ${candidates.join(", ")}`);
+      let cnameHandled = false;
+      let rawP2Domains = [];
+      let rawFbDomains = [];
+
+      const pickDomainList = async (list, label) => {
+        if (list.length === 0) return false;
+        log(`${label} (${list.length} 个): ${list.join(", ")}`);
+        if (list.length > 1 && cfg.enable_probe) {
+          const ranked = await probeBatch(list, false);
+          if (ranked.length === 0) {
+            log(`${label} 均不可达`);
+            return false;
+          }
+          logTopRankings(ranked, null);
+          desiredContents = [ranked[0].target];
+          detailNote = `均${ranked[0].avg}ms/综${ranked[0].score}`;
+          log(`最优 CNAME: ${ranked[0].target} (${detailNote})`);
+          return true;
         }
-        logTopRankings(ranked, null);
-        desiredContents = [ranked[0].target];
-        detailNote = `均${ranked[0].avg}ms/综${ranked[0].score}`;
-        log(`最优 CNAME: ${ranked[0].target} (${detailNote})`);
-      } else {
-        desiredContents = [candidates[0]];
+        desiredContents = [list[0]];
         detailNote = "直写";
-        log(`直接选用 CNAME: ${candidates[0]}`);
+        log(`直接选用 CNAME: ${list[0]}`);
+        return true;
+      };
+
+      if (carrier) {
+        rawP2Domains = (await parseMixedTargets(carrier.p2Raw)).domains;
+        const p2Domains = filterOutCooldown(rawP2Domains, runState, `CNAME ${carrier.label} P2 域名`, true);
+        if (await pickDomainList(p2Domains, `CNAME ${carrier.label} P2 域名`)) {
+          cnameHandled = true;
+        }
+      }
+
+      if (!cnameHandled) {
+        rawFbDomains = (await parseMixedTargets(cfg.fallback_targets)).domains;
+        const fbDomains = filterOutCooldown(rawFbDomains, runState, "CNAME 三网通用兜底域名", true);
+        if (await pickDomainList(fbDomains, "CNAME 三网通用兜底域名")) {
+          cnameHandled = true;
+        }
+      }
+
+      if (!cnameHandled && runState.isShortRerun) {
+        const allDomains = [...new Set([...rawP2Domains, ...rawFbDomains])];
+        if (allDomains.length > 0) {
+          log(`CNAME 全部候选域名均在避让期内，取消避让限制重测兜底（共 ${allDomains.length} 个）...`);
+          if (await pickDomainList(allDomains, "CNAME 取消避让兜底域名")) {
+            cnameHandled = true;
+          }
+        }
+      }
+
+      if (!cnameHandled) {
+        throw new Error("CNAME 模式下未找到可用优选域名，请检查 P2 或通用兜底配置");
       }
     } else if (cfg.mode === "MANUAL") {
       const ctIps = parseManualIps(cfg.ct_p1_ips);
@@ -1158,10 +1215,13 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     } else {
       const carrier = getCarrierConfig(cfg, localIsp);
       let aHandled = false;
+      let rawP2Ips = [];
+      let rawFbIps = [];
 
       if (carrier) {
         const p2Parsed = await parseMixedTargets(carrier.p2Raw);
-        const p2Ips = filterOutCooldown(p2Parsed.ips, runState, `A ${carrier.label} P2 IP`);
+        rawP2Ips = p2Parsed.ips;
+        const p2Ips = filterOutCooldown(rawP2Ips, runState, `A ${carrier.label} P2 IP`, true);
         if (p2Ips.length > 0) {
           log(`A 模式优先测速 ${carrier.label} P2 IP（共 ${p2Ips.length} 个）`);
           if (cfg.enable_probe) {
@@ -1174,7 +1234,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
               log(`A 模式 ${carrier.label} P2 IP 可用，采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
               aHandled = true;
             } else {
-              log(`A 模式 ${carrier.label} P2 IP 均不可达，继续尝试通用兜底 IP / 外部接口...`);
+              log(`A 模式 ${carrier.label} P2 IP 均不可达，继续尝试通用兜底 IP...`);
             }
           } else {
             desiredContents = p2Ips.slice(0, cfg.ip_count);
@@ -1187,7 +1247,8 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
 
       if (!aHandled) {
         const fbParsed = await parseMixedTargets(cfg.fallback_targets);
-        const fbIps = filterOutCooldown(fbParsed.ips, runState, "A 通用兜底 IP");
+        rawFbIps = fbParsed.ips;
+        const fbIps = filterOutCooldown(rawFbIps, runState, "A 通用兜底 IP", true);
         if (fbIps.length > 0) {
           log(`A 模式测速三网通用兜底 IP（共 ${fbIps.length} 个）`);
           if (cfg.enable_probe) {
@@ -1200,7 +1261,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
               log(`A 模式通用兜底 IP 可用，采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
               aHandled = true;
             } else {
-              log(`A 模式通用兜底 IP 均不可达，回退到外部接口 IP...`);
+              log(`A 模式通用兜底 IP 均不可达`);
             }
           } else {
             desiredContents = fbIps.slice(0, cfg.ip_count);
@@ -1211,26 +1272,55 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
         }
       }
 
-      if (!aHandled) {
-        const apiIps = filterOutCooldown(await fetchCandidateIps(cfg, localIsp), runState, "A 外部接口 IP");
-        if (apiIps.length === 0) {
-          throw new Error("A 模式下 P2/通用兜底 IP 均不可用，且未获取到外部接口 IP");
-        }
-        if (cfg.enable_probe) {
-          const ranked = await probeBatch(apiIps, true);
-          if (ranked.length === 0) {
-            throw new Error("A 模式下全部候选 IP（含外部接口）探测均失败");
+      // 额外优选 IP 接口（仅联通 CU 专属）
+      if (!aHandled && localIsp === "CU") {
+        const apiIps = filterOutCooldown(await fetchCandidateIps(cfg, localIsp), runState, "A 联通额外接口 IP");
+        if (apiIps.length > 0) {
+          if (cfg.enable_probe) {
+            const ranked = await probeBatch(apiIps, true);
+            if (ranked.length > 0) {
+              logTopRankings(ranked, null);
+              const picked = ranked.slice(0, cfg.ip_count);
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              log(`A 模式联通额外接口选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+              aHandled = true;
+            }
+          } else {
+            desiredContents = apiIps.slice(0, cfg.ip_count);
+            detailNote = "联通接口IP直写";
+            log(`A 模式未测速选用联通额外接口 IP: ${desiredContents.join(", ")}`);
+            aHandled = true;
           }
-          logTopRankings(ranked, null);
-          const picked = ranked.slice(0, cfg.ip_count);
-          desiredContents = picked.map((p) => p.target);
-          detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
-          log(`A 模式外部接口回退选出最优 IP: ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
-        } else {
-          desiredContents = apiIps.slice(0, cfg.ip_count);
-          detailNote = "接口IP直写";
-          log(`A 模式未测速选用外部接口 IP: ${desiredContents.join(", ")}`);
         }
+      } else if (!aHandled && cfg.custom_api) {
+        log(`A 模式当前为 ${ispLabel(localIsp)}，额外优选 IP 接口仅限联通 (CU) 使用，跳过`);
+      }
+
+      // 全部候选均在避让期时的最终兜底
+      if (!aHandled && runState.isShortRerun) {
+        const allIps = [...new Set([...rawP2Ips, ...rawFbIps])];
+        if (allIps.length > 0) {
+          log(`A 模式全部候选 IP 均在避让期内，取消避让限制重测兜底（共 ${allIps.length} 个）...`);
+          if (cfg.enable_probe) {
+            const ranked = await probeBatch(allIps, true);
+            if (ranked.length > 0) {
+              logTopRankings(ranked, null);
+              const picked = ranked.slice(0, cfg.ip_count);
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              aHandled = true;
+            }
+          } else {
+            desiredContents = allIps.slice(0, cfg.ip_count);
+            detailNote = "取消避让兜底直写";
+            aHandled = true;
+          }
+        }
+      }
+
+      if (!aHandled) {
+        throw new Error("A 模式下全部可用候选 IP 探测均失败");
       }
     }
 
