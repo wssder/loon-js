@@ -2,7 +2,7 @@
  * DNSHE 优选 DNS 更新脚本 (适配 Loon 3.5.x + Cloudflare for SaaS)
  * 支持四模式：
  *   - AUTO 模式：按本地直连运营商（电信/移动/联通）严格分级执行：
- *       1) 优先级 1：当前运营商自测 IP/网段（不受短时重跑避让影响）
+ *       1) 优先级 1：当前运营商自测 IP/网段（参与短时重跑避让，全避让后顺延至优先级 2）
  *       2) 优先级 2：当前运营商优选池（先测域名 CNAME，域名全不通再测 IP）
  *       3) 三网通用兜底：仅在当前运营商 P1/P2 全部不可用（或未识别运营商）时生效（同样先测域名再测 IP，最后才回退 custom_api）
  *   - CNAME 模式：仅测当前运营商 P2 + 通用兜底中的域名
@@ -1007,33 +1007,35 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     if (cfg.mode === "AUTO") {
       const carrier = getCarrierConfig(cfg, localIsp);
       let autoHandled = false;
+      let rawP1Ips = [];
 
       if (carrier) {
-        // 优先级 1：当前运营商自测 IP / 网段（不受短时避让影响）
-        const p1Ips = parseManualIps(carrier.p1Raw);
-        if (p1Ips.length > 0) {
-          log(`AUTO ${carrier.label} 优先级 1 (自测 IP/网段，共 ${p1Ips.length} 个)`);
-          if (cfg.enable_probe) {
-            const rankedP1 = await probeBatch(p1Ips, false);
-            if (rankedP1.length > 0) {
-              logTopRankings(rankedP1, null);
-              const picked = rankedP1.slice(0, cfg.ip_count);
-              usedManual = true;
-              desiredType = "A";
-              desiredContents = picked.map((p) => p.target);
-              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
-              log(`AUTO ${carrier.label} 优先级 1 可用，直接采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
-              autoHandled = true;
+        // 优先级 1：当前运营商自测 IP / 网段（参与短时避让，全避让后顺延至优先级 2）
+        rawP1Ips = parseManualIps(carrier.p1Raw);
+        if (rawP1Ips.length > 0) {
+          const p1Ips = filterOutCooldown(rawP1Ips, runState, `AUTO ${carrier.label} 优先级 1`, true);
+          if (p1Ips.length > 0) {
+            log(`AUTO ${carrier.label} 优先级 1 (自测 IP/网段，共 ${p1Ips.length} 个)`);
+            if (cfg.enable_probe) {
+              const rankedP1 = await probeBatch(p1Ips, false);
+              if (rankedP1.length > 0) {
+                logTopRankings(rankedP1, null);
+                const picked = rankedP1.slice(0, cfg.ip_count);
+                desiredType = "A";
+                desiredContents = picked.map((p) => p.target);
+                detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+                log(`AUTO ${carrier.label} 优先级 1 可用，直接采用: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+                autoHandled = true;
+              } else {
+                log(`AUTO ${carrier.label} 优先级 1 均不可达，自动进入优先级 2...`);
+              }
             } else {
-              log(`AUTO ${carrier.label} 优先级 1 均不可达，自动进入优先级 2...`);
+              desiredType = "A";
+              desiredContents = p1Ips.slice(0, cfg.ip_count);
+              detailNote = `${carrier.label}P1直写`;
+              log(`AUTO ${carrier.label} 未测速直接采用优先级 1: [A] ${desiredContents.join(", ")}`);
+              autoHandled = true;
             }
-          } else {
-            desiredType = "A";
-            desiredContents = p1Ips.slice(0, cfg.ip_count);
-            detailNote = `${carrier.label}P1直写`;
-            usedManual = true;
-            log(`AUTO ${carrier.label} 未测速直接采用优先级 1: [A] ${desiredContents.join(", ")}`);
-            autoHandled = true;
           }
         } else {
           log(`AUTO ${carrier.label} 未填写优先级 1 自测 IP，直接进入优先级 2`);
@@ -1105,15 +1107,36 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
 
       // 全部层级均被避让时的最终兜底（保留原列表重测，避免无节点可用）
       if (!autoHandled && runState.isShortRerun) {
-        const noCooldown = { ...runState, isShortRerun: false };
-        const rawAll = carrier ? `${carrier.p2Raw},${cfg.fallback_targets}` : cfg.fallback_targets;
         log(`AUTO 全部候选均在避让期内，取消避让限制重测兜底...`);
-        const retryRes = await trySelectDomainsThenIps(rawAll, cfg, noCooldown, "AUTO 取消避让兜底", false);
-        if (retryRes) {
-          desiredType = retryRes.desiredType;
-          desiredContents = retryRes.desiredContents;
-          detailNote = retryRes.detailNote;
-          autoHandled = true;
+        if (carrier && rawP1Ips.length > 0) {
+          if (cfg.enable_probe) {
+            const rankedP1 = await probeBatch(rawP1Ips, false);
+            if (rankedP1.length > 0) {
+              logTopRankings(rankedP1, null);
+              const picked = rankedP1.slice(0, cfg.ip_count);
+              desiredType = "A";
+              desiredContents = picked.map((p) => p.target);
+              detailNote = picked.map((p) => `均${p.avg}ms/综${p.score}`).join("/");
+              log(`AUTO 取消避让兜底采用优先级 1: [A] ${picked.map((p) => `${p.target}(均${p.avg}ms/综${p.score})`).join(", ")}`);
+              autoHandled = true;
+            }
+          } else {
+            desiredType = "A";
+            desiredContents = rawP1Ips.slice(0, cfg.ip_count);
+            detailNote = `${carrier.label}P1兜底直写`;
+            autoHandled = true;
+          }
+        }
+        if (!autoHandled) {
+          const noCooldown = { ...runState, isShortRerun: false };
+          const rawAll = carrier ? `${carrier.p2Raw},${cfg.fallback_targets}` : cfg.fallback_targets;
+          const retryRes = await trySelectDomainsThenIps(rawAll, cfg, noCooldown, "AUTO 取消避让兜底", false);
+          if (retryRes) {
+            desiredType = retryRes.desiredType;
+            desiredContents = retryRes.desiredContents;
+            detailNote = retryRes.detailNote;
+            autoHandled = true;
+          }
         }
       }
 
