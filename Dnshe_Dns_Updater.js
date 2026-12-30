@@ -754,7 +754,7 @@ function getStateKey(fqdn) {
 
 function loadRunState(fqdn, currentNetSig = "") {
   const now = Date.now();
-  const empty = { lastRunAt: 0, lastWinner: "", lastNetworkSig: "", lastSuccess: true, cooldowns: {}, isShortRerun: false };
+  const empty = { lastRunAt: 0, lastWinner: "", lastNetworkSig: "", lastSuccess: true, cooldowns: {}, prevCooldowns: {}, isShortRerun: false };
   if (typeof $persistentStore === "undefined" || !$persistentStore.read) return empty;
   try {
     const raw = $persistentStore.read(getStateKey(fqdn));
@@ -765,25 +765,40 @@ function loadRunState(fqdn, currentNetSig = "") {
     const lastNetworkSig = String(parsed.lastNetworkSig || "");
     const lastSuccess = parsed.lastSuccess !== false;
 
-    if (!lastSuccess) {
-      log(`上次运行失败，本次不触发短时避让，保留全部候选测速`);
-      return { lastRunAt, lastWinner: "", lastNetworkSig, lastSuccess: false, cooldowns: {}, isShortRerun: false };
-    }
-
     if (currentNetSig && lastNetworkSig && currentNetSig !== lastNetworkSig) {
       log(`检测到网络已更换 (${lastNetworkSig} -> ${currentNetSig})，本次不触发短时避让，保留全部候选测速`);
-      return { lastRunAt, lastWinner: "", lastNetworkSig: currentNetSig, lastSuccess: true, cooldowns: {}, isShortRerun: false };
+      return { lastRunAt, lastWinner: "", lastNetworkSig: currentNetSig, lastSuccess: true, cooldowns: {}, prevCooldowns: {}, isShortRerun: false };
     }
 
-    const activeCooldowns = {};
+    const prevCooldowns = {};
     const src = parsed && parsed.cooldowns && typeof parsed.cooldowns === "object" ? parsed.cooldowns : {};
     for (const k of Object.keys(src)) {
-      if (Number(src[k]) > now) activeCooldowns[k] = Number(src[k]);
+      if (Number(src[k]) > now) prevCooldowns[k] = Number(src[k]);
     }
     const isShortRerun = lastRunAt > 0 && now - lastRunAt <= SHORT_RERUN_WINDOW_MS;
     if (!isShortRerun) {
-      return { lastRunAt, lastWinner, lastNetworkSig: currentNetSig || lastNetworkSig, lastSuccess: true, cooldowns: {}, isShortRerun: false };
+      return { lastRunAt, lastWinner, lastNetworkSig: currentNetSig || lastNetworkSig, lastSuccess: true, cooldowns: {}, prevCooldowns: {}, isShortRerun: false };
     }
+
+    const activeCooldowns = { ...prevCooldowns };
+    if (!lastSuccess) {
+      const keptCount = Object.keys(activeCooldowns).length;
+      if (keptCount > 0) {
+        log(`上次运行失败，该次避让未生效，保留此前 ${keptCount} 个有效避让记录`);
+      } else {
+        log(`上次运行失败，该次避让未生效，保留全部候选测速`);
+      }
+      return {
+        lastRunAt,
+        lastWinner: "",
+        lastNetworkSig: currentNetSig || lastNetworkSig,
+        lastSuccess: false,
+        cooldowns: activeCooldowns,
+        prevCooldowns,
+        isShortRerun: keptCount > 0,
+      };
+    }
+
     if (lastWinner && !(activeCooldowns[lastWinner] > now)) {
       activeCooldowns[lastWinner] = now + COOLDOWN_MS;
       log(`同网络短时重复运行，直接避让上一轮节点 ${lastWinner}（30 分钟内不再测速）`);
@@ -794,6 +809,7 @@ function loadRunState(fqdn, currentNetSig = "") {
       lastNetworkSig: currentNetSig || lastNetworkSig,
       lastSuccess: true,
       cooldowns: activeCooldowns,
+      prevCooldowns,
       isShortRerun: true,
     };
   } catch (_) {
@@ -823,12 +839,32 @@ function filterOutCooldown(targets, runState, label, allowEmpty = true) {
 function saveRunState(fqdn, runState, winnerTarget, networkSig = "", success = true) {
   if (typeof $persistentStore === "undefined" || !$persistentStore.write) return;
   try {
+    const now = Date.now();
+    let preservedCooldowns = {};
+    let prevNetworkSig = (runState && runState.lastNetworkSig) || "";
+    if (success) {
+      preservedCooldowns = (runState && runState.cooldowns) || {};
+    } else if (runState && runState.prevCooldowns) {
+      preservedCooldowns = runState.prevCooldowns;
+    } else if ($persistentStore.read) {
+      const raw = $persistentStore.read(getStateKey(fqdn));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (!prevNetworkSig && parsed && parsed.lastNetworkSig) {
+          prevNetworkSig = String(parsed.lastNetworkSig);
+        }
+        const src = parsed && parsed.cooldowns && typeof parsed.cooldowns === "object" ? parsed.cooldowns : {};
+        for (const k of Object.keys(src)) {
+          if (Number(src[k]) > now) preservedCooldowns[k] = Number(src[k]);
+        }
+      }
+    }
     const data = {
-      lastRunAt: Date.now(),
+      lastRunAt: now,
       lastWinner: success ? String(winnerTarget || "") : "",
-      lastNetworkSig: String(networkSig || (runState && runState.lastNetworkSig) || ""),
+      lastNetworkSig: String(networkSig || prevNetworkSig || ""),
       lastSuccess: Boolean(success),
-      cooldowns: success ? ((runState && runState.cooldowns) || {}) : {},
+      cooldowns: preservedCooldowns,
     };
     $persistentStore.write(JSON.stringify(data), getStateKey(fqdn));
   } catch (_) {
@@ -990,6 +1026,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
   const fqdn = `${cfg.record_name}.${cfg.domain}`;
   log(`任务启动 | 目标: ${fqdn} | 模式: ${cfg.mode} | 测速: ${cfg.enable_probe}`);
   let localNet = { isp: null, ssid: "", networkSig: "" };
+  let runState = null;
   try {
     if (!cfg.api_key || !cfg.api_secret) {
       throw new Error("请在插件参数中填写 DNSHE 的 api_key 和 api_secret");
@@ -997,7 +1034,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
 
     localNet = await detectLocalNetwork();
     const localIsp = localNet.isp;
-    const runState = loadRunState(fqdn, localNet.networkSig);
+    runState = loadRunState(fqdn, localNet.networkSig);
     const subdomainId = await resolveSubdomainId(cfg);
     let desiredType = (cfg.mode === "A" || cfg.mode === "MANUAL") ? "A" : "CNAME";
     let desiredContents = [];
@@ -1360,7 +1397,7 @@ async function syncDnsheRecords(cfg, subdomainId, desiredType, desiredContents) 
     log(`${actionText}: ${msg}`);
     $notification.post("DNSHE 优选 DNS", actionText, msg);
   } catch (err) {
-    saveRunState(fqdn, null, "", localNet.networkSig, false);
+    saveRunState(fqdn, runState, "", localNet.networkSig, false);
     const errMsg = err && err.message ? err.message : String(err);
     log(`更新失败: ${errMsg}`);
     $notification.post("DNSHE 优选 DNS 失败", fqdn, errMsg);
