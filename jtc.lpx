@@ -1,0 +1,10 @@
+#!name=捷停车
+#!desc=每日签到 / 浏览找优惠 / 浏览车位优选。首次使用：启用插件后用微信打开「捷停车」小程序，抓包自动保存登录态；任务执行由外部调度触发
+#!author=wssder
+#!homepage=https://github.com/wssder/loon-js
+
+[Script]
+http-response ^https?:\/\/www\.jslife\.com\.cn\/wxhttp\/ script-path=https://raw.githubusercontent.com/wssder/loon-js/main/jtc.js, requires-body=true, timeout=20, tag=捷停车抓token
+
+[MITM]
+hostname = www.jslife.com.cn
